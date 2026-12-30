@@ -1,5 +1,5 @@
 // Screen colour picker: the swatch on the collapsed island while picking, and the result.
-// Rust (picker.rs) emits color-hover {hex}, then color-picked {hex, rgb} or color-cancel.
+// Rust (picker.rs) emits color-hover {hex, zoom}, then color-picked {hex, rgb} or color-cancel.
 import { state, $, h, call, listen, toast } from './core.js';
 
 let mode = null, timer = 0; // 'hover' | 'done' while the island shows the picker pill
@@ -23,11 +23,11 @@ export function mountPicker() {
   // a peek from just before (core.js peek()) drops 'peeking' when its timer ends: keep it while the pill is ours
   new MutationObserver(() => mode && !island.classList.contains('peeking') && island.classList.add('peeking'))
     .observe(island, { attributeFilter: ['class'] });
-  listen('color-hover', ({ hex }) => {
+  listen('color-hover', ({ hex, zoom }) => {
     if (state.detached) return; // a popped-out window stays open: only the result shows (a toast)
     clearTimeout(timer);
     mode = 'hover';
-    show(hex, hexEl, h('span.pick-hint', {}, 'Click to pick · Esc'));
+    show(hex, hexEl, h('span.pick-hint', {}, zoom > 1 ? `${zoom}× · Click to pick · Esc` : 'Scroll to zoom · Esc'));
   });
   listen('color-picked', ({ hex }) => {
     if (state.isOpen) return hide(), toast(`Copied ${hex}`); // popped out, or reopened mid-pick: the pill is hidden

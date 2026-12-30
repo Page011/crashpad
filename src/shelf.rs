@@ -73,10 +73,11 @@ fn edit(app: &AppHandle, f: impl FnOnce(&mut Vec<Item>) -> Res<()>) -> Res<Vec<I
 }
 
 /// Paths of the items with these ids that still exist, in shelf order.
-fn paths(app: &AppHandle, ids: &[u64]) -> Res<Vec<PathBuf>> {
+pub(crate) fn paths(app: &AppHandle, ids: &[u64]) -> Res<Vec<PathBuf>> {
     let st = app.state::<Pad>();
     let list = st.shelf.lock().unwrap();
     let wanted: Vec<PathBuf> = list.iter().filter(|i| ids.contains(&i.id)).map(|i| PathBuf::from(&i.path)).collect();
+    drop(list); // disconnected drives can be slow to answer exists()
     if wanted.is_empty() {
         return Err("Nothing selected".into());
     }
@@ -175,7 +176,11 @@ pub async fn shelf_reveal(app: AppHandle, id: u64) -> Res<()> {
 /// Put the files on the clipboard (CF_HDROP), so they can be pasted into Explorer or any app.
 #[tauri::command]
 pub async fn shelf_copy(app: AppHandle, ids: Vec<u64>) -> Res<()> {
-    let files: Vec<String> = paths(&app, &ids)?.iter().map(|p| p.to_string_lossy().into()).collect();
+    copy_files(&paths(&app, &ids)?)
+}
+
+pub(crate) fn copy_files(paths: &[PathBuf]) -> Res<()> {
+    let files: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into()).collect();
     let _open = clipboard_win::Clipboard::new_attempts(10).map_err(err)?;
     clipboard_win::raw::set_file_list_with(&files, clipboard_win::options::DoClear).map_err(err)
 }

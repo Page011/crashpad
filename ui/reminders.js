@@ -1,5 +1,5 @@
 // Reminders tab: natural-language add bar, grouped list, snooze, and an island alert when one is due.
-import { state, $, $$, h, icon, iconBtn, call, listen, shell, clamp } from './core.js';
+import { state, $, $$, h, icon, iconBtn, call, listen, shell, clamp, emit } from './core.js';
 
 const MIN = 60e3, HOUR = 60 * MIN;
 const DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -291,6 +291,7 @@ function openMenu(id) {
 function set(l) {
   if (!l) return;
   list = l;
+  emit('reminders', list);
   const had = alerting.size;
   for (const id of alerting.keys()) if (!find(id)?.fired || find(id).done) alerting.delete(id);
   if (had && !alerting.size) shell.dismissAlert(); // handled elsewhere (list, snooze, delete)
@@ -406,7 +407,6 @@ export default {
   },
   show() { render(); preview(); input.focus(); },
   hide() { closeMenu(); endEdit(true); },
-  onOpen() { if (state.tab === 'reminders') render(); },
   onClose() { closeMenu(); endEdit(true); },
   keydown,
   dropFiles() {},

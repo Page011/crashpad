@@ -8,6 +8,38 @@ section[data-pane="live"] {
   .lv-ic svg { width: 14px; height: 14px; }
   .lv-empty { margin: 0; padding: 10px 12px; text-align: start; }
 
+  /* ---------- Pomodoro ---------- */
+  .lv-focus {
+    grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 10px 16px; align-items: center; padding: 12px 14px; border-radius: var(--r-lg);
+    --phase: var(--accent); background: linear-gradient(110deg, color-mix(in srgb, var(--phase) 13%, transparent), transparent 70%), var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .lv-focus.rest { --phase: var(--ok); }
+  .lv-clock, .lv-topic { display: flex; flex-direction: column; min-width: 0; gap: 4px; }
+  .lv-clock { min-width: 6em; }
+  .lv-phase { font-size: .72em; text-transform: uppercase; letter-spacing: .08em; color: var(--phase); }
+  .lv-countdown { font-size: 1.8em; line-height: 1.04; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .lv-rounds { display: flex; gap: 4px; margin-top: 2px; }
+  .lv-rounds i { flex: 1; height: 4px; border-radius: 4px; background: var(--surface-2); }
+  .lv-rounds .filled { background: var(--accent); }
+  .lv-rounds .current { box-shadow: inset 0 0 0 1px var(--accent); }
+  .lv-focus-actions, .lv-plan-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .lv-focus-note { font-size: .83em; line-height: 1.4; }
+  .lv-focus-note b { display: block; font-size: 1.22em; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lv-plan { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 10px; }
+  .lv-lengths { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
+  .lv-lengths label { display: grid; gap: 4px; font-size: .85em; min-width: 0; }
+  .lv-lengths input { width: 100%; }
+  .lv-plan-row { margin-top: 8px; font-size: .91em; }
+  .lv-plan-row label { margin-right: auto; }
+  @container pane (max-width: 520px) {
+    .lv-focus { grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding: 10px; }
+    .lv-focus-actions { grid-column: 1 / -1; }
+    .lv-focus-actions .btn { flex: 1; }
+    .lv-lengths { gap: 5px; }
+  }
+
   /* ---------- now playing ---------- */
   .lv-np {
     display: flex; align-items: center; gap: 12px; min-height: 64px;
@@ -110,8 +142,9 @@ section[data-pane="live"] {
     .lv-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px 24px; align-items: start; }
     .lv-media { grid-column: 1; }
     .lv-audio, .lv-timers, .lv-next { grid-column: 1; }
-    .lv-sys { grid-column: 2; grid-row: 1 / span 2; }
-    .lv-specs { grid-column: 2; grid-row: 3 / span 2; }
+    .lv-focus { grid-row: 1; }
+    .lv-sys { grid-column: 2; grid-row: 2 / span 2; }
+    .lv-specs { grid-column: 2; grid-row: 4 / span 2; }
     .lv-tiles { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
   }
   /* side docks: tight column */

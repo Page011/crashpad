@@ -3,8 +3,12 @@
 use super::*;
 use std::sync::atomic::AtomicU8;
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{CLR_INVALID, GetDC, GetPixel, ReleaseDC},
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{
+        BLACK_BRUSH, CLR_INVALID, COLORONCOLOR, FillRect, FrameRect, GetDC, GetMonitorInfoW,
+        GetPixel, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        ReleaseDC, SRCCOPY, SetStretchBltMode, StretchBlt, WHITE_BRUSH,
+    },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE},
@@ -14,6 +18,87 @@ use windows::Win32::{
 
 /// One pick at a time.
 static PICKING: AtomicBool = AtomicBool::new(false);
+pub(crate) fn active() -> bool {
+    PICKING.load(Relaxed)
+}
+
+static WHEEL: AtomicI32 = AtomicI32::new(0);
+const ZOOMS: [i32; 5] = [1, 3, 5, 9, 15];
+const SIDE: i32 = 135; // odd multiple of every zoom, with one exact centre pixel
+
+#[derive(Default)]
+struct Zoom {
+    level: i32,
+    remainder: i32,
+}
+
+impl Zoom {
+    fn scroll(&mut self, delta: i32) -> i32 {
+        self.remainder += delta;
+        self.level = (self.level + self.remainder / 120).clamp(0, ZOOMS.len() as i32 - 1);
+        self.remainder %= 120;
+        ZOOMS[self.level as usize]
+    }
+}
+
+fn lens_axis(point: i32, low: i32, high: i32) -> i32 {
+    let start = if point + 30 + SIDE <= high { point + 30 } else { point - 30 - SIDE };
+    start.clamp(low, (high - SIDE).max(low))
+}
+
+// The lens belongs to the picking thread. It is never activated and accepts no clicks.
+struct Lens(HWND);
+impl Lens {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let lens = Self(CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, SIDE, SIDE, None, None,
+                Some(GetModuleHandleW(None)?.into()), None,
+            )?);
+            SetLayeredWindowAttributes(lens.0, COLORREF(0), 255, LWA_ALPHA)?;
+            let _ = SetWindowDisplayAffinity(lens.0, WDA_EXCLUDEFROMCAPTURE);
+            Ok(lens)
+        }
+    }
+
+    fn draw(&self, x: i32, y: i32, zoom: i32) {
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            let r = info.rcMonitor;
+            let (left, top) = (lens_axis(x, r.left, r.right), lens_axis(y, r.top, r.bottom));
+            let _ = SetWindowPos(self.0, Some(HWND_TOPMOST), left, top, SIDE, SIDE, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let screen = GetDC(None);
+            let dc = GetDC(Some(self.0));
+            let white = HBRUSH(GetStockObject(WHITE_BRUSH).0);
+            let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+            let rect = |inset| RECT { left: inset, top: inset, right: SIDE - inset, bottom: SIDE - inset };
+            FillRect(dc, &rect(0), black);
+            SetStretchBltMode(dc, COLORONCOLOR);
+            // Clip to the current display, retaining the exact centre at the very edges.
+            let radius = (SIDE / zoom) / 2;
+            let (sx, sy) = ((x - radius).max(r.left), (y - radius).max(r.top));
+            let (w, h) = ((x + radius + 1).min(r.right) - sx, (y + radius + 1).min(r.bottom) - sy);
+            let _ = StretchBlt(dc, (sx - x + radius) * zoom, (sy - y + radius) * zoom, w * zoom, h * zoom,
+                Some(screen), sx, sy, w, h, SRCCOPY);
+            let center = (SIDE - zoom) / 2;
+            for (inset, brush) in [(0, black), (1, white), (center - 2, black), (center - 1, white)] {
+                FrameRect(dc, &rect(inset), brush);
+            }
+            ReleaseDC(Some(self.0), dc);
+            ReleaseDC(None, screen);
+        }
+    }
+}
+impl Drop for Lens {
+    fn drop(&mut self) {
+        unsafe { let _ = DestroyWindow(self.0); }
+    }
+}
 // What the hook saw. It runs on the picking thread (inside PeekMessageW), so these never race.
 static SEEN: AtomicU8 = AtomicU8::new(0);
 const PICKED: u8 = 1;
@@ -43,6 +128,11 @@ fn pixel(x: i32, y: i32) -> Option<u32> {
 /// hook's point), a right press cancels; both, and their releases, never reach the app below.
 unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let msg = wp.0 as u32;
+    if code == HC_ACTION as i32 && msg == WM_MOUSEWHEEL && SEEN.load(Relaxed) == 0 {
+        let data = unsafe { (*(lp.0 as *const MSLLHOOKSTRUCT)).mouseData };
+        WHEEL.fetch_add((data >> 16) as i16 as i32, Relaxed);
+        return LRESULT(1);
+    }
     let bit = match msg {
         WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
         WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
@@ -78,6 +168,8 @@ impl Drop for Hook {
 /// The picking thread: hook the mouse, pump its messages, report hover / pick / cancel.
 fn run(app: &AppHandle) -> windows::core::Result<()> {
     SEEN.store(0, Relaxed);
+    WHEEL.store(0, Relaxed);
+    let (mut zoom, mut last_zoom, mut lens) = (Zoom::default(), 1, None::<Lens>);
     HELD.store(0, Relaxed);
     let _hook = Hook(unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook), Some(GetModuleHandleW(None)?.into()), 0)? });
     let (start, mut next, mut last, mut done) = (Instant::now(), Instant::now(), CLR_INVALID, false);
@@ -114,21 +206,36 @@ fn run(app: &AppHandle) -> windows::core::Result<()> {
                 next = Instant::now() + Duration::from_millis(16);
                 if let Some((x, y)) = cursor()
                     && let Some(c) = pixel(x as i32, y as i32)
-                    && c != last
                 {
-                    last = c;
-                    let _ = app.emit("color-hover", serde_json::json!({ "hex": color(c).0 }));
+                    let scale = zoom.scroll(WHEEL.swap(0, Relaxed));
+                    if scale > 1 {
+                        if lens.is_none() {
+                            lens = Some(Lens::new()?);
+                        }
+                        if let Some(lens) = &lens {
+                            lens.draw(x as i32, y as i32, scale);
+                        }
+                    } else {
+                        lens = None;
+                    }
+                    if c != last || last_zoom != scale {
+                        (last, last_zoom) = (c, scale);
+                        let _ = app.emit("color-hover", serde_json::json!({ "hex": color(c).0, "zoom": scale }));
+                    }
                 }
             }
         }
         // keep the hook until the swallowed click is released, so the app below never gets half a click
-        if done && (HELD.load(Relaxed) == 0 || late) {
-            return Ok(());
+        if done {
+            lens = None;
+            if HELD.load(Relaxed) == 0 || late {
+                return Ok(());
+            }
         }
     }
 }
 
-/// Start picking: collapses the panel; emits "color-hover" {hex} while moving, then
+/// Start picking: collapses the panel; emits "color-hover" {hex, zoom} while moving, then
 /// "color-picked" {hex, rgb} (hex also copied, so it joins the clipboard history) or "color-cancel"
 /// (right click, Esc, or 30 s). A call while already picking does nothing.
 #[tauri::command]
@@ -152,6 +259,23 @@ mod tests {
     use super::*;
 
     // pure parts only: running the picker would read the screen and swallow a real click
+    #[test]
+    fn zoom_accumulates_precision_wheels_and_stops_at_limits() {
+        let mut zoom = Zoom::default();
+        assert_eq!(zoom.scroll(-120), 1);
+        assert_eq!(zoom.scroll(60), 1);
+        assert_eq!(zoom.scroll(60), 3);
+        assert_eq!(zoom.scroll(1200), 15);
+        assert_eq!(zoom.scroll(-120), 9);
+        assert_eq!(zoom.scroll(-360), 1);
+        for scale in ZOOMS {
+            assert_eq!(SIDE % scale, 0);
+            assert_eq!(SIDE / scale % 2, 1);
+        }
+        assert_eq!(lens_axis(-1, -1920, 0), -31 - SIDE);
+        assert_eq!(lens_axis(-1920, -1920, 0), -1890);
+    }
+
     #[test]
     fn colorref_to_css() {
         assert_eq!(color(0x0033_6699), ("#996633".to_string(), "rgb(153, 102, 51)".to_string()));

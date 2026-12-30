@@ -4,7 +4,9 @@
 mod audio;
 mod capture;
 mod clip;
+mod convert;
 mod dock;
+mod downloads;
 mod ocr;
 mod picker;
 mod notes;
@@ -29,7 +31,6 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent,
     ipc::{InvokeBody, Request},
 };
-use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
@@ -48,9 +49,18 @@ fn now_ms() -> u64 {
 // ---------- config ----------
 
 #[derive(Serialize, Deserialize, Clone)]
+struct DockPosition {
+    edge: String,
+    offset: f64,
+    gap: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(default, rename_all = "camelCase")]
 struct Config {
     hotkey: String,
+    monitor: String,
+    monitor_docks: std::collections::HashMap<String, DockPosition>,
     /// top | bottom | left | right | top-left | top-right | bottom-left | bottom-right
     edge: String,
     offset: f64,
@@ -87,8 +97,10 @@ struct Config {
     anim_ms: f64,
     bounce: f64,
     peek: bool,
-    /// clipboard | notes | shots | reminders
     default_tab: String,
+    tutorial_collapsed: bool,
+    hover_open: bool,
+    hover_delay_ms: f64,
     slam: bool,
     slam_zone: String,
     slam_push: f64,
@@ -120,6 +132,7 @@ struct Config {
     float_rect: [f64; 4],
     float_on_top: bool,
     reminder_sound: bool,
+    focus_plan: live::FocusPlan,
     /// The tab that was showing last (used when default_tab is "last").
     last_tab: String,
     /// Shaking a file you're dragging pops the panel open on the Shelf.
@@ -134,6 +147,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkey: "Alt+C".into(),
+            monitor: String::new(),
+            monitor_docks: Default::default(),
             edge: "top".into(),
             offset: 50.,
             gap: 6.,
@@ -158,6 +173,9 @@ impl Default for Config {
             bounce: 0.18,
             peek: true,
             default_tab: "notes".into(),
+            tutorial_collapsed: false,
+            hover_open: true,
+            hover_delay_ms: 350.,
             slam: true,
             slam_zone: "panel".into(),
             slam_push: 150.,
@@ -181,6 +199,7 @@ impl Default for Config {
             float_rect: [0.; 4],
             float_on_top: true,
             reminder_sound: true,
+            focus_plan: live::FocusPlan::default(),
             last_tab: "notes".into(),
             shake_open: true,
             pill_activities: true,
@@ -202,7 +221,7 @@ impl Config {
         let edges = ["top", "bottom", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right"];
         pick(&mut self.edge, &edges, &d.edge);
         pick(&mut self.slam_zone, &["panel", "edge"], &d.slam_zone);
-        let tabs = ["clipboard", "notes", "shots", "reminders", "shelf", "live"];
+        let tabs = ["clipboard", "notes", "shots", "reminders", "shelf", "live", "calculator", "downloads"];
         pick(&mut self.default_tab, &[&tabs[..], &["last"]].concat(), &d.default_tab);
         pick(&mut self.last_tab, &tabs, &d.last_tab);
         if !self.pill_visible {
@@ -214,6 +233,7 @@ impl Config {
         pick(&mut self.clip_click, &["paste", "copy"], &d.clip_click);
         pick(&mut self.shot_layout, &["grid", "row"], &d.shot_layout);
         pick(&mut self.shot_fit, &["contain", "cover"], &d.shot_fit);
+        self.focus_plan.clamp_minutes();
         for (v, lo, hi) in [
             (&mut self.offset, 0., 100.),
             (&mut self.gap, 0., 200.),
@@ -227,6 +247,7 @@ impl Config {
             (&mut self.font_size, 8., 40.),
             (&mut self.anim_ms, 0., 3000.),
             (&mut self.bounce, 0., 0.5),
+            (&mut self.hover_delay_ms, 100., 2000.),
             (&mut self.slam_push, 0., 5000.),
             (&mut self.slam_dwell_ms, 0., 5000.),
             (&mut self.leave_delay_ms, 0., 10000.),
@@ -355,6 +376,9 @@ struct Pad {
     dragging: AtomicBool,
     /// Where the reminder alert card is (physical px inside the window) while `interactive`.
     alert_rect: Mutex<Option<[f64; 4]>>,
+    /// Last settled, collapsed island bounds, relative to the window in physical pixels.
+    pill_rect: Mutex<Option<[f64; 4]>>,
+    live_visible: AtomicBool,
     /// Pinned open: no auto-close on blur or mouse leave (Esc / hotkey still close).
     pinned: AtomicBool,
     /// Countdown timers (Live tab); see live.rs.
@@ -434,6 +458,7 @@ struct Ready {
     open: bool,
     detached: bool,
     notice: Option<String>,
+    first_launch: bool,
 }
 
 #[tauri::command]
@@ -443,6 +468,7 @@ fn ready(app: AppHandle) -> Ready {
     Ready {
         open: st.open.load(Relaxed),
         detached: st.detached.load(Relaxed),
+        first_launch: !config_path(&app).exists(),
         notice: (!notices.is_empty()).then(|| notices.join(" ")),
     }
 }
@@ -479,8 +505,11 @@ fn set_config(app: AppHandle, cfg: Config) -> Res<Config> {
         notify(&app, CAPTURE, None);
     }
     if cfg.autostart != old.autostart {
-        let al = app.autolaunch();
+        let al = startup(&app).map_err(err)?;
         if cfg.autostart { al.enable() } else { al.disable() }.map_err(err)?;
+        if al.is_enabled().map_err(err)? != cfg.autostart {
+            return Err("Check crashpad in Windows Settings → Apps → Startup".into());
+        }
         st.cfg.lock().unwrap().autostart = cfg.autostart;
     }
     let scope = app.asset_protocol_scope();
@@ -491,8 +520,15 @@ fn set_config(app: AppHandle, cfg: Config) -> Res<Config> {
         let _ = scope.allow_directory(&cfg.notes_dir, true);
     }
     *st.cfg.lock().unwrap() = cfg.clone();
-    clip::trim(&app);
-    place(&app).map_err(err)?;
+    if cfg.clipboard_max != old.clipboard_max || cfg.clip_persist != old.clip_persist {
+        clip::trim(&app);
+    }
+    if cfg.monitor != old.monitor || cfg.edge != old.edge || cfg.offset != old.offset || gap(&cfg) != gap(&old)
+        || panel_size(&cfg) != panel_size(&old) || cfg.bounce != old.bounce
+        || cfg.slam_zone != old.slam_zone || cfg.slam != old.slam || cfg.hotkey != old.hotkey
+    {
+        place(&app).map_err(err)?;
+    }
     save_config(&app)?;
     let now = st.cfg.lock().unwrap().clone(); // place() may have shrunk the panel to fit
     Ok(now)
@@ -511,6 +547,13 @@ fn quit(app: AppHandle) {
 }
 
 // ---------- main ----------
+
+// auto-launch 0.5 writes app_path verbatim into the Windows Run command line.
+// Quote the executable even when installed under a path containing spaces.
+fn startup(app: &AppHandle) -> io::Result<auto_launch::AutoLaunch> {
+    let exe = std::env::current_exe()?;
+    Ok(auto_launch::AutoLaunch::new(&app.package_info().name, &format!("\"{}\"", exe.display()), &[] as &[&str]))
+}
 
 fn main() {
     tauri::Builder::default()
@@ -532,7 +575,6 @@ fn main() {
                 })
                 .build(),
         )
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .setup(|app| {
             let h = app.handle().clone();
@@ -543,7 +585,7 @@ fn main() {
             if chord(&cfg.capture_hotkey).is_some_and(|c| Some(c) == chord(&cfg.hotkey)) {
                 cfg.capture_hotkey.clear();
             }
-            cfg.autostart = h.autolaunch().is_enabled().unwrap_or(false);
+            cfg.autostart = startup(&h)?.is_enabled().unwrap_or(false);
             let scope = h.asset_protocol_scope();
             let _ = scope.allow_directory(&cfg.screenshots_dir, false);
             let _ = scope.allow_directory(&cfg.notes_dir, true); // sketches and pasted images
@@ -580,6 +622,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             let app = window.app_handle();
             // Alt+F4 on the panel just collapses it; Quit lives in Settings
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -597,7 +642,12 @@ fn main() {
             open_config_dir,
             quit,
             dock::set_detached,
+            dock::list_monitors,
             dock::set_interactive,
+            dock::set_pill_rect,
+            live::set_live_visible,
+            downloads::list_downloads,
+            downloads::download_action,
             dock::set_pinned,
             clip::get_clips,
             clip::use_clip,
@@ -618,6 +668,7 @@ fn main() {
             notes::render_md,
             notes::open_link,
             shots::list_shots,
+            shots::pin_shot,
             shots::copy_image,
             shots::open_shot,
             shots::reveal_shot,
@@ -635,6 +686,7 @@ fn main() {
             live::get_media,
             live::get_timers,
             live::add_timer,
+            live::start_focus,
             live::update_timer,
             live::remove_timer,
             shelf::get_shelf,
@@ -645,6 +697,7 @@ fn main() {
             shelf::shelf_reveal,
             shelf::shelf_copy,
             shelf::shelf_zip,
+            convert::shelf_convert,
             shelf::shelf_drag,
             capture::append_inbox,
             ocr::ocr_image,
@@ -678,6 +731,30 @@ mod tests {
         assert!(!out.contains("notesPath") && !out.contains("pillVisible"));
         let fresh = Config::default().sanitize(Path::new("C:\\Docs"), Path::new("C:\\Pics"));
         assert_eq!(fresh.notes_dir, "C:\\Docs\\crashpad");
+    }
+
+    #[test]
+    fn tutorial_starts_expanded_and_remembers_skip() {
+        let mut cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.tutorial_collapsed);
+        cfg.tutorial_collapsed = true;
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["tutorialCollapsed"], true);
+        assert!(serde_json::from_value::<Config>(saved).unwrap().tutorial_collapsed);
+    }
+
+    #[test]
+    fn hover_and_new_tabs_survive_config_roundtrip() {
+        let old: Config = serde_json::from_str(r#"{"hotkey":"Alt+M"}"#).unwrap();
+        assert!(old.hover_open);
+        assert_eq!(old.hover_delay_ms, 350.);
+        let cfg: Config = serde_json::from_str(r#"{"hoverOpen":false,"hoverDelayMs":-1,"defaultTab":"calculator","lastTab":"downloads"}"#).unwrap();
+        let cfg = cfg.sanitize(Path::new(""), Path::new(""));
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["hoverOpen"], false);
+        assert_eq!(saved["hoverDelayMs"], 100.);
+        assert_eq!(saved["defaultTab"], "calculator");
+        assert_eq!(saved["lastTab"], "downloads");
     }
 
     #[test]

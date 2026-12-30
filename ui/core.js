@@ -53,6 +53,7 @@ export function toast(msg, err = false) {
 /** Brief message on the collapsed island (Dynamic Island "activity"). */
 export function peek(title, text) {
   const p = $('#peek'), island = $('#island');
+  if (island.classList.contains('picking')) return; // the swatch owns the pill until pick or cancel
   const shown = String(text).replace(/\s+/g, ' ').slice(0, 140);
   p.replaceChildren(h('b', {}, title), shown);
   island.classList.add('peeking');

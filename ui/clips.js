@@ -5,10 +5,11 @@ import { state, on, h, icon, iconBtn, toast, peek, call, listen, assetUrl, ago, 
 import { copyTextFrom } from './ocr.js';
 import { pickColor } from './picker.js';
 
-const FILTERS = [['all', 'All'], ['text', 'Text'], ['image', 'Images'], ['files', 'Files']];
+const FILTERS = [['all', 'All'], ['favorites', 'Favourites'], ['text', 'Text'], ['image', 'Images'], ['files', 'Files']];
+let editor;
 const rows = new Map(); // clip id -> row, reused across updates so thumbnails don't reload
 let list, search, clearBtn, hint, chips, selEl;
-let clips = [], view = [], sel = 0, selId = null, filter = 'all', armed = 0, heard = false;
+let clips = [], view = [], sel = 0, selId = null, filter = 'all', armed = 0, revision = 0, loaded = -1;
 let follow = null; // text a Transform just copied: selected once it lands, so Enter pastes it
 
 /** Text transforms for the Transform… menu, in menu order. Each throws when it doesn't apply. */
@@ -43,11 +44,21 @@ const GROUPS = new Set(['Trim whitespace', 'Pretty JSON', 'URL encode', 'Base64 
 const fileName = p => p.split(/[\\/]/).pop() || p;
 const glyph = name => h('span.clip-glyph', { html: icon(name) });
 
-/** One line for the collapsed island's "Copied" peek. */
-function preview(c) {
-  if (c.kind === 'image') return 'Image';
-  if (c.kind === 'files') return c.files.length === 1 ? fileName(c.files[0]) : `${c.files.length} files`;
-  return c.text;
+async function refresh() {
+  if (loaded === revision) return render();
+  list.inert = true;
+  const version = revision, next = await call('get_clips');
+  if (version !== revision || !state.isOpen || state.tab !== 'clipboard') return;
+  list.inert = false;
+  if (!next) {
+    clips = [];
+    return render();
+  }
+  const fresh = loaded >= 0 && next[0]?.id !== clips[0]?.id;
+  loaded = version;
+  clips = next;
+  render();
+  if (fresh && next.length) rows.get(next[0].id)?.classList.add('enter');
 }
 
 function row(c) {
@@ -62,48 +73,50 @@ function row(c) {
     c.kind === 'image' ? ['Image', c.text]
     : c.kind === 'files' ? [c.files.map(fileName).join(', '), n === 1 ? 'File' : `${n} files`]
     : [c.text.trim().slice(0, 400), `${c.text.length.toLocaleString()} chars`];
-  const pin = iconBtn('pin', c.pinned ? 'Unpin (Ctrl+P)' : 'Pin (Ctrl+P)', e => { e.stopPropagation(); togglePin(c); }, 'clip-pin');
+  const pin = iconBtn('star', c.pinned ? 'Remove from favourites (Ctrl+P)' : 'Add to favourites (Ctrl+P)', e => { e.stopPropagation(); togglePin(c); }, 'clip-pin');
   const del = iconBtn('trash', 'Delete (Shift+Del)', e => { e.stopPropagation(); call('remove_clip', { id: c.id }); });
   pin.setAttribute('aria-pressed', c.pinned);
   pin.tabIndex = del.tabIndex = -1; // Ctrl+P / Shift+Del cover the keyboard; rows stay one tab stop
   return h(`div.clip${c.pinned ? '.pinned' : ''}`, {
-    id: `clip-${c.id}`, role: 'option', 'aria-selected': 'false',
+    id: `clip-${c.id}`, role: 'option', 'aria-selected': 'false', dataset: { label: c.favoriteLabel || '' },
     title: c.kind === 'files' ? c.files.join('\n') : null,
     onclick: e => act(c.id, e.shiftKey),
     oncontextmenu: e => { e.preventDefault(); rowMenu(c, e); },
     onanimationend: e => e.currentTarget.classList.remove('enter'), // else re-inserting replays it
   },
   lead,
-  h('div.clip-body', {}, h('div.clip-text', {}, text), h('div.clip-meta', {}, meta, ' · ', h('span.clip-time'))),
+  h('div.clip-body', {}, c.favoriteLabel && h('div.clip-label', {}, c.favoriteLabel),
+    h('div.clip-text', {}, text), h('div.clip-meta', {}, meta, ' · ', h('span.clip-time'))),
   h('div.clip-acts', {}, pin, del));
 }
 
 function render() {
   const q = search.value.trim().toLowerCase();
-  const hit = c => (filter === 'all' || c.kind === filter) &&
-    (!q || `${c.kind === 'image' ? 'image ' : ''}${c.text}\n${c.files.join('\n')}`.toLowerCase().includes(q));
+  const hit = c => (filter === 'all' || c.kind === filter || (filter === 'favorites' && c.pinned)) &&
+    (!q || `${c.favoriteLabel || ''}\n${c.kind === 'image' ? 'image ' : ''}${c.text}\n${c.files.join('\n')}`.toLowerCase().includes(q));
   const shown = clips.filter(hit), pinned = shown.filter(c => c.pinned);
   view = [...pinned, ...shown.filter(c => !c.pinned)];
   const ids = new Set(clips.map(c => c.id));
   for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id);
   const els = view.map(c => {
     let el = rows.get(c.id);
-    if (!el || el.classList.contains('pinned') !== c.pinned) rows.set(c.id, (el = row(c)));
+    if (!el || el.classList.contains('pinned') !== c.pinned || el.dataset.label !== (c.favoriteLabel || '')) rows.set(c.id, (el = row(c)));
     el.querySelector('.clip-time').textContent = ago(c.time);
     return el;
   });
   const head = t => h('div.clips-head', { role: 'presentation' }, t);
   const p = pinned.length;
   list.replaceChildren(
-    ...(p ? [head('Pinned'), ...els.slice(0, p), ...(els.length > p ? [head('Recent')] : [])] : []),
+    ...(p ? [head('Favourites'), ...els.slice(0, p), ...(els.length > p ? [head('Recent')] : [])] : []),
     ...els.slice(p),
-    ...(view.length ? [] : [h('div.empty', {}, clips.length ? 'No matches' : 'Copy something and it lands here')]),
+    ...(view.length ? [] : [h('div.empty', {}, filter === 'favorites' && !q ? 'Star a clip to keep it here' : clips.length ? 'No matches' : 'Copy something and it lands here')]),
   );
   const f = follow === null ? -1 : view.findIndex(c => c.kind === 'text' && c.text === follow);
   if (f >= 0) follow = null;
   const i = f >= 0 ? f : view.findIndex(c => c.id === selId);
   select(i >= 0 ? i : sel, f >= 0); // a removed clip hands the selection to the one now in its place
   clearBtn.disabled = !clips.some(c => !c.pinned);
+  clearBtn.hidden = filter === 'favorites';
 }
 
 function select(i, scroll = false) {
@@ -128,6 +141,29 @@ async function act(id, other) {
 
 const togglePin = c => call('pin_clip', { id: c.id, pinned: !c.pinned });
 
+function closeEditor(focus = false) {
+  editor.hidden = true;
+  editor.replaceChildren();
+  if (focus) search.focus();
+}
+
+function nameFavorite(c) {
+  const field = h('input', { type: 'text', maxlength: 100, 'aria-label': 'Favourite name and tags',
+    placeholder: 'Name or #tags', value: c.favoriteLabel ?? '' });
+  const save = async () => {
+    const result = await call('pin_clip', { id: c.id, pinned: true, label: field.value });
+    if (result !== undefined && editor.contains(field)) closeEditor(true);
+  };
+  field.onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); save(); }
+  };
+  editor.replaceChildren(field, h('button.btn', { type: 'button', onclick: save }, 'Save'),
+    iconBtn('x', 'Cancel', () => closeEditor(true)));
+  editor.hidden = false;
+  field.focus();
+  field.select();
+}
+
 /** Right-click menu for a clip (the same actions as the keys). */
 function rowMenu(c, at) {
   const i = view.findIndex(x => x.id === c.id);
@@ -137,7 +173,8 @@ function rowMenu(c, at) {
   const copy = { label: 'Copy', icon: 'copy', kbd: pasteFirst ? 'Shift+Enter' : 'Enter', run: () => call('use_clip', { id: c.id, paste: false }).then(r => r !== undefined && toast('Copied')) };
   menu([
     ...(pasteFirst ? [paste, copy] : [copy, paste]),
-    { label: c.pinned ? 'Unpin' : 'Pin', icon: c.pinned ? 'pin-off' : 'pin', kbd: 'Ctrl+P', run: () => togglePin(c) },
+    { label: c.pinned ? 'Remove from favourites' : 'Add to favourites', icon: 'star', kbd: 'Ctrl+P', run: () => togglePin(c) },
+    { label: 'Name favourite…', icon: 'pen', run: () => nameFavorite(c) },
     'sep',
     c.kind === 'text' && { label: 'Transform…', icon: 'wand', kbd: 'Ctrl+T', run: () => transformMenu(c, at) },
     c.kind === 'image' && { label: 'Copy text', icon: 'scan-text', run: () => copyTextFrom(c.image) },
@@ -193,11 +230,13 @@ function disarm() {
 function updateHint() {
   const [a, b] = state.cfg.clipClick === 'copy' ? ['copy', 'paste'] : ['paste', 'copy'];
   const k = (key, what) => h('span', {}, h('span.kbd', {}, key), ` ${what}`);
-  hint.replaceChildren(k('Enter', a), k('Shift+Enter', b), k('Ctrl+P', 'pin'), k('Ctrl+T', 'transform'), k('Shift+Del', 'delete'));
+  hint.replaceChildren(k('Enter', a), k('Shift+Enter', b), k('Ctrl+P', 'star'), k('Ctrl+T', 'transform'), k('Shift+Del', 'delete'));
 }
 
 function keydown(e) {
   const k = e.key, t = e.target;
+  if (!editor.hidden && k === 'Escape') return closeEditor(true), true;
+  if (editor.contains(t)) return false;
   if ((k === 'Enter' || k === ' ') && t.closest?.('button')) return false; // let buttons click
   if (k === 'Escape') {
     if (armed) disarm();
@@ -207,7 +246,7 @@ function keydown(e) {
   }
   const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 8, PageUp: -8 }[k];
   if (step && !e.altKey) { e.preventDefault(); select(sel + step, true); return true; }
-  const c = view[sel];
+  const c = loaded === revision ? view[sel] : null;
   if (k === 'Enter' && c) { e.preventDefault(); act(c.id, e.shiftKey); return true; }
   if (e.ctrlKey && k.toLowerCase() === 'p') { e.preventDefault(); if (c) togglePin(c); return true; } // also stops print
   // Ctrl+T, not T: the search box has the keyboard (type-to-search)
@@ -231,51 +270,41 @@ export default {
     });
     chips = FILTERS.map(([f, label]) =>
       h(`button.chip${f === filter ? '.on' : ''}`, { type: 'button', 'aria-pressed': String(f === filter), onclick: () => setFilter(f) }, label));
-    clearBtn = h('button.chip.clips-clear', { type: 'button', title: 'Clear history (pinned clips stay)', onclick: clear, onblur: disarm }, 'Clear');
+    clearBtn = h('button.chip.clips-clear', { type: 'button', title: 'Clear history (favourites stay)', onclick: clear, onblur: disarm }, 'Clear');
+    editor = h('div.toolbar.clip-editor', { hidden: true });
     list = h('div.clips-list.scroll#clips-list', { role: 'listbox', 'aria-label': 'Clipboard history' });
     hint = h('div.clips-hint');
     pane.append(
       h('div.clips-bar', {},
         h('label.clips-search', {}, h('span.clips-search-icon', { html: icon('search') }), search),
         h('div.clips-filters', { role: 'group', 'aria-label': 'Show' }, ...chips, clearBtn),
-        iconBtn('pipette', 'Pick a colour from the screen', () => pickColor(), 'clips-pick')),
+        iconBtn('pipette', 'Pick a colour from the screen · Scroll to zoom', () => pickColor(), 'clips-pick')),
+      editor,
       list,
       hint,
     );
     updateHint();
     on('config', updateHint);
-    listen('clips', next => {
-      heard = true;
-      const fresh = next[0] && next[0].id !== clips[0]?.id;
-      clips = next;
-      render();
-      if (!fresh) return;
-      const el = rows.get(next[0].id); // replay the arrival animation on the new top clip
-      el?.classList.remove('enter');
-      void el?.offsetWidth;
-      el?.classList.add('enter');
-      if (!state.isOpen && state.cfg.peek) peek('Copied', preview(next[0]));
+    listen('clips', preview => {
+      revision++;
+      if (state.isOpen && state.tab === 'clipboard') refresh();
+      else if (preview && !state.isOpen && state.cfg.peek) peek('Copied', preview);
     });
-    call('get_clips').then(got => {
-      if (got && !heard) { clips = got; render(); }
-    });
-    render();
   },
 
   show() {
-    render(); // fresh relative times
+    refresh();
     search.focus({ preventScroll: true });
   },
-  hide: () => disarm(),
+  hide() { disarm(); closeEditor(); },
   onOpen() {
     // like Win+V: every open starts at the newest clip
     search.value = '';
     selId = follow = null;
     sel = 0;
-    render();
     list.scrollTop = 0;
   },
-  onClose: () => disarm(),
+  onClose() { disarm(); closeEditor(); },
   keydown,
   dropFiles(paths) {
     if (!paths?.length) return;

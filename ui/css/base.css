@@ -44,7 +44,7 @@ a { color: var(--accent); }
 [data-orient=vertical] .panel { flex-direction: row; padding: 12px 12px 12px 8px; }
 [data-orient=vertical][data-edge=right] .panel { flex-direction: row-reverse; padding: 12px 8px 12px 12px; }
 
-.tabs { position: relative; display: flex; align-items: center; gap: 2px; flex: none; min-width: 0; container: tabs / inline-size; }
+.tabs { position: relative; display: flex; align-items: center; gap: 2px; flex: none; min-width: 0; min-height: 0; container: tabs / inline-size; overflow: auto; scrollbar-width: none; }
 .tabs .spacer { flex: 1; align-self: stretch; min-width: 8px; }
 .tab-tools { display: contents; }
 .tab {
@@ -63,17 +63,21 @@ a { color: var(--accent); }
   transition: translate .4s var(--ease), width .4s var(--ease), height .4s var(--ease);
 }
 /* not enough room for every label: keep the active one */
-@container tabs (max-width: 560px) {
+@container tabs (max-width: 1100px) {
   .tab:not([aria-selected=true]) { padding: 0 9px; }
   .tab:not([aria-selected=true]) span { display: none; }
 }
-@container tabs (max-width: 300px) {
-  .tab { padding: 0 9px; }
+@container tabs (max-width: 510px) {
+  .tab, .tab:not([aria-selected=true]) { padding: 0 clamp(2px, 5cqw - 14px, 9px); }
   .tab span { display: none; }
+}
+@container tabs (max-width: 275px) {
+  .tab, .tab:not([aria-selected=true]) { padding: 0 1px; }
+  .tabs .spacer { min-width: 0; }
 }
 [data-orient=vertical] .tabs { flex-direction: column; width: 40px; container-type: normal; }
 [data-orient=vertical] .tabs .spacer { min-height: 8px; }
-[data-orient=vertical] .tab { width: 38px; height: 38px; padding: 0; border-radius: 12px; }
+[data-orient=vertical] .tab { width: 38px; height: clamp(20px, (var(--panel-h) - 112px) / 9, 38px); padding: 0; border-radius: 12px; }
 [data-orient=vertical] .tab span { display: none; }
 [data-orient=vertical] .tab svg { width: 19px; height: 19px; }
 [data-orient=vertical] .tab-ind { border-radius: 12px; }
@@ -230,8 +234,3 @@ body:is([data-material=frosted], [data-material=glass]) .ctx {
 .ctx-label { flex: 1; }
 .ctx-item .kbd { margin-left: 12px; }
 .ctx-sep { height: 1px; margin: 4px 6px; background: var(--line); }
-
-/* ---------- 7 tabs: labels only for the active tab when the bar is narrow ---------- */
-@media (max-width: 860px) {
-  body[data-orient=horizontal]:not(.detached) .tab:not([aria-selected=true]) > span { display: none; }
-}

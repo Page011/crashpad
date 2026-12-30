@@ -62,6 +62,9 @@ section[data-pane="clipboard"] .clip:hover .icon-btn,
 section[data-pane="clipboard"] .clip.sel .icon-btn,
 section[data-pane="clipboard"] .clip.pinned .clip-pin { opacity: 1; }
 section[data-pane="clipboard"] .clip.pinned .clip-pin { color: var(--accent); }
+.clip.pinned .clip-pin svg { fill: currentColor; }
+.clip-label { font-weight: 600; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.clip-editor input { flex: 1; min-width: 0; }
 section[data-pane="clipboard"] .clip-acts .icon-btn:last-child:hover { color: var(--danger); }
 
 /* a new (or re-copied) clip slides in on top */

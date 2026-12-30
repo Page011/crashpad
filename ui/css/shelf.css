@@ -3,6 +3,9 @@ section[data-pane="shelf"] { gap: 8px; }
 
 /* ---- toolbar ---- */
 section[data-pane="shelf"] .shelf-bar { flex-wrap: wrap; gap: 6px; }
+.shelf-convert { flex-wrap: wrap; gap: 6px; }
+.shelf-convert select { width: auto; }
+.shelf-convert .muted { font-size: .8em; }
 section[data-pane="shelf"] .shelf-ico { display: grid; flex: none; }
 section[data-pane="shelf"] .shelf-count { margin-left: auto; font-size: .78em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 section[data-pane="shelf"] .shelf-clear:hover { color: var(--danger); }

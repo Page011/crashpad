@@ -721,7 +721,7 @@ async function flush() {
   at.text = text;
   if (at !== cur) return;
   const lines = text.replace(FM, '').split('\n').map(plainLine).filter(Boolean), m = meta() ?? (notes.unshift(stub(at.name)), notes[0]);
-  Object.assign(m, { title: lines[0] ?? '', snippet: lines.slice(1).join(' ').slice(0, 90), modified: Date.now(), words: countWords(text), text });
+  Object.assign(m, { title: lines[0]?.slice(0, 200) ?? '', snippet: lines.slice(1).join(' ').slice(0, 90), modified: Date.now(), words: countWords(text), text });
   sortNotes();
   renderList();
   renderHead();
@@ -796,12 +796,35 @@ async function openFirst() {
   const n = notes.find(x => x.name === state.cfg.lastNote) ?? notes[0];
   n ? await openNote(n.name) : blank();
 }
+// Shared by the palette and the sidebar. Keep the snapshot separate from the
+// editor's mutable rows, including any edit made while a scan was in flight.
+let snapshot = { dir: '', rows: new Map() }, scanId = 0;
+export async function listNotes() {
+  await shell.flushConfig('notesDir');
+  const dir = state.cfg.notesDir, id = ++scanId, old = snapshot.dir === dir ? snapshot.rows : new Map();
+  const known = Object.fromEntries(Array.from(old, ([name, row]) => [name, row.stamp]));
+  const list = await call('list_notes', { knownDir: dir, known });
+  if (!list || state.cfg.notesDir !== dir) return;
+  const rows = new Map(list.map(n => [n.name, { ...old.get(n.name), ...n }]));
+  if (id === scanId) snapshot = { dir, rows };
+  return Array.from(rows.values(), n => ({ ...n }));
+}
 async function refresh() {
-  await shell.flushConfig(); // a folder just picked in Settings must reach Rust before it lists
-  const dir = state.cfg.notesDir, l = await call('list_notes');
+  const l = await listNotes();
   if (!l) return;
+  if (listDir === state.cfg.notesDir && l.length === notes.length && l.every((n, i) => {
+    const old = notes[i];
+    return n.stamp && n.name === old.name && n.stamp === old.stamp && n.pinned === old.pinned;
+  })) {
+    // Preserve the rows, handlers and scroll position when reopening an unchanged folder.
+    $$('.nt-row time', listEl).forEach((el, i) => {
+      const age = ago(shown[i].modified);
+      if (age !== el.textContent) el.textContent = age;
+    });
+    return;
+  }
   notes = l;
-  listDir = dir;
+  listDir = state.cfg.notesDir;
   renderList();
   renderHead();
   renderFoot();
@@ -1099,7 +1122,7 @@ export default {
     togglePop(false);
     return run(() => leave(false)); // resolves once saved
   },
-  onOpen() {
+  refreshInbox() {
     if (booted && pane.classList.contains('active')) sync();
   },
   onClose() {

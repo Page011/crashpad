@@ -1,4 +1,18 @@
 /* Settings pane. Everything scoped under the pane. */
+.set-tour-mini {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 12px;
+  border: 0; border-radius: inherit; background: none; font-size: .9em; font-weight: 500;
+}
+.set-tour-mini:hover { background: var(--hover); }
+.set-tour-mini span { display: flex; color: var(--accent); }
+.set-tour-mini span:last-child { margin-left: auto; color: var(--muted); }
+.set-tour { padding: 14px 16px; background: linear-gradient(125deg, var(--sel), transparent 65%); border-radius: inherit; }
+.set-tour > div:first-child, .set-tour > div:last-child, .set-tour strong { display: flex; align-items: center; gap: 8px; }
+.set-tour strong { font-size: 1.18em; margin-right: auto; }
+.set-tour strong span { display: flex; }
+.set-tour p { margin: 8px 0; font-size: .94em; }
+.set-tour > div:last-child { justify-content: flex-end; margin-top: 12px; flex-wrap: wrap; }
+.set-tour button:first-child { margin-right: auto; }
 section[data-pane=settings] .set-wrap { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
 
 section[data-pane=settings] .set-nav { display: flex; gap: 4px; flex: none; overflow-x: auto; scrollbar-width: none; padding: 1px; }
@@ -121,7 +135,7 @@ section[data-pane=settings] .style-card:is(:hover, :focus-visible) .mini:is([dat
 /* roomy (popped out): section list on the left */
 @container pane (min-width: 640px) {
   section[data-pane=settings] .set-wrap { flex-direction: row; gap: 14px; }
-  section[data-pane=settings] .set-nav { flex-direction: column; width: 150px; overflow: visible; }
+  section[data-pane=settings] .set-nav { flex-direction: column; width: 150px; overflow-y: auto; }
   section[data-pane=settings] .set-nav .chip { justify-content: flex-start; height: 30px; border-radius: var(--r-sm); background: none; color: var(--muted); }
   section[data-pane=settings] .set-nav .chip:hover { background: var(--hover); color: var(--fg); }
   section[data-pane=settings] .set-nav .chip.on { background: var(--surface-2); color: var(--fg); }

@@ -1,0 +1,6 @@
+{
+  "identifier": "pins",
+  "description": "Move and dismiss floating screenshots.",
+  "windows": ["pin-*"],
+  "permissions": ["core:window:allow-close", "core:window:allow-start-dragging"]
+}

@@ -5,7 +5,8 @@ use super::*;
 // ---------- commands: screenshots ----------
 
 pub(crate) fn shots_dir(app: &AppHandle) -> PathBuf {
-    PathBuf::from(&app.state::<Pad>().cfg.lock().unwrap().screenshots_dir)
+    let dir = PathBuf::from(&app.state::<Pad>().cfg.lock().unwrap().screenshots_dir);
+    std::path::absolute(&dir).unwrap_or(dir)
 }
 
 /// Resolve a bare file name inside the screenshots folder; rejects anything path-like.
@@ -37,14 +38,45 @@ pub async fn list_shots(app: AppHandle) -> Res<Vec<Shot>> {
             Some(Shot { name: e.file_name().to_string_lossy().into(), path: path.to_string_lossy().into(), modified })
         })
         .collect();
-    shots.sort_by_key(|s| std::cmp::Reverse(s.modified));
-    shots.truncate(200); // ponytail: newest 200 only; page it if people hoard more
+    let order = |a: &Shot, b: &Shot| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name));
+    if shots.len() > 200 {
+        shots.select_nth_unstable_by(200, order);
+        shots.truncate(200);
+    }
+    shots.sort_unstable_by(order);
     Ok(shots)
 }
 
 #[tauri::command]
+pub async fn pin_shot(app: AppHandle, name: String) -> Res<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let path = shot_path(&app, &name)?;
+    if !is_image(&path) || !path.is_file() {
+        return Err("Screenshot unavailable".into());
+    }
+    let (w, h) = image::image_dimensions(&path).map_err(err)?;
+    let zoom = (640. / w as f64).min(460. / h as f64).min(1.);
+    let path = serde_json::to_string(&path).map_err(err)?;
+    let label = format!("pin-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("pin.html".into()))
+        .title(name)
+        .always_on_top(true)
+        .decorations(false)
+        .skip_taskbar(true)
+        .resizable(true)
+        .focused(false)
+        .inner_size((w as f64 * zoom).max(120.), (h as f64 * zoom).max(80.))
+        .min_inner_size(120., 80.)
+        .center()
+        .initialization_script(format!("window.__PIN_PATH__ = {path};"))
+        .build().map_err(err)?;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn copy_image(app: AppHandle, name: String) -> Res<()> {
-    set_clipboard(image::open(shot_path(&app, &name)?).map_err(err)?.into_rgba8())
+    set_clipboard(upright(&shot_path(&app, &name)?)?.into_rgba8())
 }
 
 fn set_clipboard(img: image::RgbaImage) -> Res<()> {
@@ -133,12 +165,48 @@ fn marked_up(app: &AppHandle, request: &Request) -> Res<(PathBuf, image::RgbaIma
     let name = request.headers().get("name").and_then(|v| v.to_str().ok()).unwrap_or_default();
     let path = shot_path(app, &uri_decode(name))?;
     let mut img = upright(&path)?.into_rgba8();
-    composite(&mut img, image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(err)?);
+    if let Some(value) = request.headers().get("edit") {
+        let edit = serde_json::from_slice(value.as_bytes()).map_err(err)?;
+        img = transform(img, edit)?;
+    }
+    if !png.is_empty() {
+        composite(&mut img, image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(err)?);
+    }
     Ok((path, img))
 }
 
+#[derive(Deserialize)]
+struct Edit {
+    source: [u32; 2],
+    crop: [u32; 4],
+    turns: u8,
+}
+
+/// The page reduces all crops and quarter turns to a single source rect and rotation.
+fn transform(mut img: image::RgbaImage, edit: Edit) -> Res<image::RgbaImage> {
+    use image::imageops;
+    let [w, h] = edit.source;
+    if img.dimensions() != (w, h) {
+        return Err("The image size changed. Reopen it before editing.".into());
+    }
+    let [x, y, cw, ch] = edit.crop;
+    if cw == 0 || ch == 0 || cw > w || ch > h || x > w - cw || y > h - ch {
+        return Err("Invalid crop".into());
+    }
+    if (cw, ch) != (w, h) {
+        img = imageops::crop_imm(&img, x, y, cw, ch).to_image();
+    }
+    Ok(match edit.turns {
+        0 => img,
+        1 => imageops::rotate90(&img),
+        2 => imageops::rotate180(&img),
+        3 => imageops::rotate270(&img),
+        _ => return Err("Invalid rotation".into()),
+    })
+}
+
 /// The shot the way the page drew on it: <img> honours EXIF rotation (phone photos), image::open doesn't.
-fn upright(path: &Path) -> Res<image::DynamicImage> {
+pub(crate) fn upright(path: &Path) -> Res<image::DynamicImage> {
     let mut dec = image::ImageReader::open(path).map_err(err)?.into_decoder().map_err(err)?;
     image::Limits::default().reserve(image::ImageDecoder::total_bytes(&dec)).map_err(err)?; // image::open's 512 MB cap
     let turn = image::ImageDecoder::orientation(&mut dec).map_err(err)?;
@@ -217,6 +285,20 @@ mod tests {
         assert_eq!(dims(image::DynamicImage::new_rgba8(1920, 1080)), (240, 135));
         assert_eq!(dims(image::DynamicImage::new_rgb8(50, 400)), (30, 240));
         assert_eq!(dims(image::DynamicImage::new_rgba8(100, 60)), (100, 60)); // small ones stay sharp
+    }
+
+    #[test]
+    fn crop_and_rotate_preserve_pixels_and_check_bounds() {
+        let base = image::RgbaImage::from_fn(4, 3, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let edit = |crop, turns| Edit { source: [4, 3], crop, turns };
+        let out = transform(base.clone(), edit([1, 1, 3, 2], 1)).unwrap();
+        assert_eq!(out.dimensions(), (2, 3));
+        assert_eq!(out[(0, 0)], base[(1, 2)]);
+        assert_eq!(out[(1, 2)], base[(3, 1)]);
+        for crop in [[0, 0, 0, 1], [0, 0, 5, 3], [u32::MAX, 0, 2, 2], [0, 1, 3, 3]] {
+            assert!(transform(base.clone(), edit(crop, 0)).is_err());
+        }
+        assert!(transform(base, edit([0, 0, 4, 3], 4)).is_err());
     }
 
     #[test]

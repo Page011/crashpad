@@ -2,8 +2,8 @@
 // timer, else music, else the next reminder within the hour. A change of volume, mute or power
 // source flashes over those for a moment (a HUD). Off with cfg.pillActivities.
 // island.css sizes the island from --i-al (the content's length) and hides it when open/peeking/alerting.
-import { T, state, $, h, icon, on, listen, call } from './core.js';
-import { mmss, withArt } from './live.js';
+import { state, $, h, icon, on, listen } from './core.js';
+import { mmss } from './live.js';
 
 const MIN = 60e3;
 const MUSIC = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>';
@@ -14,17 +14,15 @@ export function mountActivity(root) {
   el = root;
   island = $('#island');
   if (!el || !island) return;
-  listen('media', m => { media = withArt(m); render(); }).then(() => call('get_media')).then(m => { if (m && !media) { media = withArt(m); render(); } });
-  listen('timers', t => { timers = t ?? []; render(); });
-  listen('reminders', r => { reminders = r ?? []; render(); });
+  // Live and Reminders fetch once, after registering their due-alert handlers.
+  on('media', m => { media = m; render(); });
+  on('timers', t => { timers = t; render(); });
+  on('reminders', r => { reminders = r; render(); });
   on('config', render);
   on('close', render);
-  call('get_timers').then(t => { if (t) { timers = t; render(); } });
-  // a moment later: reminders.js's own fetch must reach Rust first (it arms the due alerts)
-  setTimeout(() => call('get_reminders').then(r => { if (r) { reminders = r; render(); } }), 1500);
   setInterval(render, 1000);
   // the HUDs: only changes (never the first reading) and only while collapsed
-  listen('audio', a => {
+  on('audio', a => {
     const was = sound;
     sound = a;
     if (!was) return;
@@ -33,8 +31,8 @@ export function mountActivity(root) {
     const v = Math.round(a.volume * 100);
     if (a.muted !== was.muted || v !== Math.round(was.volume * 100))
       show({ kind: 'volume', id: a.muted, muted: a.muted, icon: a.muted ? 'volume-x' : 'volume', level: v, text: `${v}%` }, 1500);
-  }).then(() => T.core.invoke('get_audio')).then(a => (sound ??= a), () => {}); // no output device: no baseline, no toast
-  listen('stats', s => {
+  });
+  listen('power', s => {
     const was = power;
     power = s.battery == null ? undefined : s.charging;
     if (was !== undefined && power !== undefined && power !== was)
@@ -51,11 +49,18 @@ function show(a, ms) {
   render();
 }
 
-/** What to show: a HUD > timer > music > reminder. */
+/** What to show: a HUD > active Pomodoro > timer > music > reminder. */
 function pick() {
   if (flash) return flash;
   const now = Date.now();
-  const t = timers.filter(t => !t.done && t.end > 0).sort((a, b) => a.end - b.end)[0];
+  const focus = timers.find(t => t.pomodoro && !t.done && t.end);
+  if (focus) {
+    const rest = focus.pomodoro.onBreak;
+    return { kind: 'pomodoro', id: rest, icon: rest ? 'coffee' : 'focus', cls: rest ? 'act-ok' : '',
+      text: `${rest ? 'Break' : 'Focus'} ${mmss(focus.end - now)}`,
+      level: Math.min(100, Math.max(0, 100 * (1 - (focus.end - now) / focus.total))) };
+  }
+  const t = timers.find(t => !t.done && t.end > 0); // sorted by end in Rust
   if (t) return { kind: 'timer', id: t.id, text: mmss(t.end - now) };
   const m = media;
   if (m && (m.status === 'playing' || m.status === 'paused') && (m.title || m.thumb)) return { kind: 'music', id: `${m.title}\0${m.artist}`, thumb: m.thumb, paused: m.status !== 'playing' };
@@ -75,7 +80,9 @@ function build(a) {
 }
 
 function render() {
+  if (state.isOpen) return;
   const a = state.cfg.pillActivities === false ? null : pick();
+  if (!a && !key) return;
   island.classList.toggle('activity', !!a);
   if (!a) {
     key = '';
@@ -83,7 +90,7 @@ function render() {
     island.style.removeProperty('--i-al');
     return;
   }
-  const k = `${a.kind}:${a.id}:${a.paused ?? ''}`;
+  const k = `${a.kind}:${a.id}:${a.paused ?? ''}:${!!a.thumb}`;
   if (k !== key) {
     key = k;
     el.dataset.kind = a.kind;

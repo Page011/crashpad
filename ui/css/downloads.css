@@ -1,0 +1,14 @@
+.dl-toolbar { padding: 4px; }
+.dl-toolbar input { flex: 1; }
+.dl-meta { display: flex; justify-content: space-between; font-size: .84em; padding: 6px 8px; }
+.dl-list { flex: 1; padding: 0 3px; }
+.dl-row { display: flex; align-items: center; gap: 3px; padding-right: 6px; border-radius: var(--r-md); }
+.dl-row:is(:hover, :focus-within) { background: var(--surface); }
+.dl-file { display: flex; flex: 1; min-width: 0; gap: 10px; padding: 8px; align-items: center; border: none; border-radius: inherit; background: none; text-align: left; }
+.dl-icon { display: grid; place-items: center; width: 34px; height: 36px; background: var(--sel); border-radius: 9px; flex: none; }
+.dl-description { min-width: 0; }
+.dl-description .muted { font-size: .82em; }
+.dl-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+@container pane (max-width: 345px) {
+  .dl-meta span + span, .dl-row .icon-btn:last-child, .dl-icon { display: none; }
+}

@@ -1,0 +1,7 @@
+body { margin: 0; background: #151619; color: white; font: 13px "Segoe UI", sans-serif; user-select: none; }
+img { display: block; width: 100vw; height: 100vh; object-fit: contain; cursor: move; }
+button, output { position: fixed; color: white; background: #141519df; border: 1px solid #ffffff40; border-radius: 16px; }
+button { top: 8px; right: 8px; width: 30px; height: 30px; opacity: 0; cursor: pointer; font-size: 20px; transition: opacity .15s; }
+body:hover button, button:focus-visible { opacity: 1; }
+button:hover { background: #a23b3b; }
+output { bottom: 10px; left: 50%; transform: translateX(-50%); padding: 5px 10px; white-space: nowrap; pointer-events: none; }

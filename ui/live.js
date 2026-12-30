@@ -1,6 +1,6 @@
 // Live tab: what's playing, output volume and mutes, countdown timers, the next reminders, system gauges
 // and this PC's specs.
-import { T, state, $, $$, h, icon, iconBtn, call, listen, shell } from './core.js';
+import { T, state, $, $$, h, icon, iconBtn, call, listen, shell, on, emit } from './core.js';
 
 const MIN = 60e3;
 const QUICK = [['1m', MIN], ['5m', 5 * MIN], ['10m', 10 * MIN], ['25m', 25 * MIN]];
@@ -64,7 +64,7 @@ function when(ms) {
 let pane, input, hint, tlist, np, rlist, tiles, specsEl, audio, sndSec, vol, volV, muteBtn, micBtn;
 let timers = [], media = null, stats = null, reminders = [], specs = null, sel = null, snd = null;
 let art = { key: '', thumb: '' };
-export function withArt(m) {
+function withArt(m) {
   const key = `${m.title}\0${m.artist}`;
   if (m.thumb) art = { key, thumb: m.thumb };
   else if (art.key === key) m.thumb = art.thumb;
@@ -84,7 +84,7 @@ function renderMedia() {
     npKey = null;
     return np.replaceChildren(h('div.lv-art.lv-art-none', { html: ico('music') }), h('div.lv-np-text', {}, h('div.lv-np-title.muted', {}, 'Nothing playing')));
   }
-  const playing = m.status === 'playing', key = [m.title, m.artist, m.album, m.app, m.thumb, m.duration > 0].join('\0');
+  const playing = m.status === 'playing', key = [m.title, m.artist, m.album, m.app, !!m.thumb, m.duration > 0].join('\0');
   if (key === npKey) {
     // same track: update in place, so buttons keep focus and the art doesn't re-animate every second
     const p = pct(m.position, m.duration), prog = np.querySelector('.lv-prog');
@@ -114,7 +114,7 @@ function renderMedia() {
 }
 
 // ---------- sound (Rust polls Core Audio and sends "audio" on every change) ----------
-let vTimer = 0, sentAt = 0, sending = Promise.resolve();
+let vTimer = 0, settleTimer = 0, sentAt = 0, sending = Promise.resolve();
 const paintVol = v => { vol.value = v; vol.style.setProperty('--p', `${v}%`); volV.textContent = `${v}%`; };
 function renderSound() {
   sndSec.hidden = !snd;
@@ -128,7 +128,12 @@ function renderSound() {
   sndSec.classList.toggle('lv-muted', snd.muted);
 }
 // no output device is a state, not an error: the card just hides (no toast)
-const loadSound = () => T.core.invoke('get_audio').catch(() => null).then(a => { snd = a; renderSound(); });
+function setSound(a) {
+  snd = a;
+  if (a) emit('audio', a);
+  if (visible()) renderSound();
+}
+const loadSound = () => T.core.invoke('get_audio').catch(() => null).then(setSound);
 /** At most ~20 set_volume a second while dragging; the release ('change') sends the final value. */
 function sendVolume() {
   clearTimeout(vTimer);
@@ -137,7 +142,8 @@ function sendVolume() {
   const volume = vol.value / 100;
   // one at a time: async commands run in parallel in Rust, so an earlier set could land after the final one
   sending = sending.then(() => call('set_volume', { volume }));
-  setTimeout(renderSound, 550); // then catch up with anything that changed meanwhile
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(renderSound, 550); // catch up after the last slider change
 }
 function dragVolume() {
   paintVol(+vol.value);
@@ -151,10 +157,117 @@ async function toggleMute(key, cmd) {
   if ((await call(cmd, { on })) === undefined) loadSound();
 }
 
+// ---------- Pomodoro ----------
+// A Pomodoro is one timer across the whole cycle. Rust advances it even with the panel closed.
+let focusTimer = null, dismissFocusAlert, focusCard, task, planForm, phase, countdown, detail, dots, controls;
+const plan = () => state.cfg.focusPlan ?? { focus: 25, short: 5, long: 15, chime: true };
+export const currentFocus = () => focusTimer;
+export function showFocus() {
+  shell.showTab('live');
+  focusCard.scrollIntoView({ block: 'start' });
+}
+export async function startFocus(label = '') {
+  await shell.flushConfig('focusPlan');
+  return (await call('start_focus', { label })) !== undefined;
+}
+
+function editPlan() {
+  if (!planForm.hidden) {
+    planForm.hidden = true;
+    controls.querySelector('.btn').disabled = false;
+    return;
+  }
+  const current = plan();
+  const minutes = (id, title, max) => h('label', {}, title, h('input', {
+    name: id, type: 'number', min: 1, max, required: true, value: current[id], 'aria-label': title + ' in minutes',
+  }));
+  planForm.replaceChildren(
+    h('span.lv-h', {}, 'Duration in minutes'),
+    h('div.lv-lengths', {}, minutes('focus', 'Focus', 120), minutes('short', 'Short break', 60), minutes('long', 'Long break', 60)),
+    h('div.lv-plan-row', {},
+      h('label', {}, h('input', { type: 'checkbox', name: 'chime', checked: current.chime }), ' Chime'),
+      h('button.chip', { type: 'button', onclick: editPlan }, 'Cancel'),
+      h('button.btn', { type: 'submit' }, 'Save')));
+  planForm.hidden = false;
+  controls.querySelector('.btn').disabled = true;
+  planForm.elements.focus.focus();
+}
+
+function buildFocus() {
+  phase = h('strong.lv-phase', { 'aria-live': 'polite' });
+  countdown = h('span.lv-countdown', { role: 'timer' });
+  dots = h('div.lv-rounds', { role: 'img' }, ...Array.from({ length: 4 }, () => h('i')));
+  task = h('input.lv-task', { type: 'text', placeholder: 'Optional task', 'aria-label': 'Optional focus task',
+    maxlength: 120, autocomplete: 'off', onkeydown: e => {
+      if (e.key === 'Enter' && !e.isComposing && planForm.hidden) { e.preventDefault(); startFocus(task.value); }
+    } });
+  detail = h('span.lv-focus-note.muted');
+  controls = h('div.lv-focus-actions');
+  planForm = h('form.lv-plan', { hidden: true, onsubmit: e => {
+    e.preventDefault();
+    const { focus, short, long, chime } = planForm.elements;
+    shell.setConfig({ focusPlan: { focus: +focus.value, short: +short.value, long: +long.value, chime: chime.checked } }, 0);
+    planForm.hidden = true;
+    renderFocus();
+  } });
+  focusCard = h('section.lv-focus', { 'aria-label': 'Pomodoro focus mode' },
+    h('div.lv-clock', {}, phase, countdown, dots),
+    h('div.lv-topic', {}, task, detail), controls, planForm);
+  return focusCard;
+}
+
+function renderFocus() {
+  const t = focusTimer, p = t?.pomodoro, ready = t?.done, paused = t && !ready && !t.end;
+  const { focus, short, long } = p?.plan ?? plan();
+  const rest = p?.onBreak, n = p?.completed ?? 0;
+  const title = rest ? (n === 4 ? 'Long break' : 'Break') : 'Focus';
+  const button = (label, fn, primary = false) => h(primary ? 'button.btn' : 'button.chip', { type: 'button', onclick: fn }, label);
+  const hadFocus = controls.contains(document.activeElement);
+  focusCard.classList.toggle('rest', !!rest && !ready);
+  phase.textContent = !t ? 'Pomodoro' : ready ? 'Ready' : paused ? 'Paused' : title;
+  countdown.textContent = mmss(!t || ready ? focus * MIN : left(t));
+  dots.setAttribute('aria-label', `${n} of 4 focus sessions complete`);
+  [...dots.children].forEach((dot, i) => {
+    dot.classList.toggle('filled', i < n);
+    dot.classList.toggle('current', !!t && !rest && i === n);
+  });
+  task.hidden = !!t;
+  if (!t) {
+    detail.textContent = `${short} min break · ${long} min after 4 rounds`;
+    const start = button('Start focus', () => startFocus(task.value), true);
+    start.disabled = !planForm.hidden;
+    controls.replaceChildren(start, iconBtn('settings', 'Pomodoro settings', editPlan));
+  } else {
+    task.value = '';
+    planForm.hidden = true;
+    const status = ready ? `${n} of 4 rounds complete · Break over` : rest ? `${paused ? title + ' · ' : ''}${n} of 4 rounds complete`
+      : `Round ${n + 1} of 4 · ${n === 3 ? long : short} min break next`;
+    detail.replaceChildren(...(t.label ? [h('b', { title: t.label }, t.label)] : []), status);
+    const buttons = [];
+    if (!ready) buttons.push(button(paused ? 'Resume' : 'Pause', () => toggle(t), !rest));
+    if (rest) buttons.push(button('Start focus', () => act(t.id, 'next'), true));
+    buttons.push(iconBtn('x', 'End Pomodoro and reset rounds', () => remove(t.id)));
+    controls.replaceChildren(...buttons);
+  }
+  if (hadFocus) controls.firstElementChild.focus({ preventScroll: true });
+}
+
+function focusDone(t) {
+  const p = t.pomodoro, rest = p.completed === 4 ? 'Long break' : 'Break';
+  dismissFocusAlert = shell.alert({
+    title: t.done ? 'Break over' : `Focus ${p.completed} of 4 complete`,
+    text: t.done ? t.label || 'Ready for the next round?' : `${rest} until ${new Date(t.end).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`,
+    actions: t.done ? [{ label: 'Start focus', primary: true, run: () => act(t.id, 'next') }]
+      : [{ label: 'OK', primary: true }],
+  });
+  if (p.plan.chime) chime();
+}
+
 // ---------- timers ----------
 function preview() {
   const p = parseTimer(input.value);
   hint.textContent = p ? `${dur(p.ms)}${p.label ? ` · ${p.label}` : ''}` : input.value.trim() ? 'e.g. 12m, 1h30, 1:30 or “tea 10 min”' : '';
+  if (hint.textContent && visible()) hint.scrollIntoView({ block: 'nearest' });
 }
 async function add(ms, label = '') {
   if (!ms) return;
@@ -188,6 +301,7 @@ function row(t) {
 }
 
 function renderTimers() {
+  renderFocus();
   const hadFocus = tlist.contains(document.activeElement), prev = rows().findIndex(el => +el.dataset.id === sel);
   tlist.replaceChildren(...(timers.length ? timers.map(row) : [h('div.empty.lv-empty', {}, 'No timers running.')]));
   const ids = timers.map(t => t.id);
@@ -218,6 +332,7 @@ function step(dir) {
 /** Once a second: remaining time and the progress rings (Rust fires "timer-done" itself). */
 function tick() {
   if (!visible()) return;
+  if (focusTimer?.end && !focusTimer.done) countdown.textContent = mmss(left(focusTimer));
   for (const el of rows()) {
     const t = timers.find(t => t.id === +el.dataset.id);
     if (!t) continue;
@@ -228,6 +343,7 @@ function tick() {
 }
 
 function onDone(t) {
+  if (t.pomodoro) return focusDone(t);
   const label = t.label || dur(t.total);
   shell.alert({
     title: 'Timer done', text: label,
@@ -314,10 +430,12 @@ async function loadSpecs() {
 function keydown(e) {
   const k = e.key, t = e.target, done = () => (e.preventDefault(), true);
   if (e.ctrlKey || e.altKey || e.metaKey) return false;
+  if (k === 'Escape' && !planForm.hidden) return editPlan(), done();
   if (t === input) {
     if (k === 'Enter' && !e.isComposing) return submit(), done();
     if (k === 'ArrowDown' && timers.length) return step(1), done();
     if (k === 'Escape' && input.value) return (input.value = ''), preview(), done();
+    if (k.length === 1) input.parentElement.scrollIntoView({ block: 'nearest' });
     return false;
   }
   const row = t.closest?.('.lv-t'), id = row ? +row.dataset.id : null, timer = timers.find(t => t.id === id);
@@ -354,6 +472,7 @@ export default {
     micBtn = iconBtn('mic', 'Mute microphone', () => toggleMute('micMuted', 'set_mic_mute'));
     sndSec = sec('lv-audio', 'Audio', h('div.lv-snd', {}, muteBtn, vol, volV, micBtn));
     pane.append(h('div.lv-scroll.scroll', {}, h('div.lv-grid', {},
+      buildFocus(),
       sec('lv-media', 'Now playing', np),
       sndSec,
       sec('lv-timers', 'Timers',
@@ -367,31 +486,46 @@ export default {
     renderTimers();
     renderReminders();
     // Rust sends the (large) art once per track; later ticks carry an empty thumb = keep it
-    listen('media', m => { media = withArt(m); renderMedia(); }).then(() => call('get_media')).then(m => { if (m && !media) { media = withArt(m); renderMedia(); } });
+    const setMedia = m => {
+      media = withArt(m);
+      emit('media', media);
+      if (visible()) renderMedia();
+    };
+    listen('media', setMedia).then(() => call('get_media')).then(m => { if (m && !media) setMedia(m); });
     listen('stats', s => { stats = s; renderStats(); });
     renderSound();
-    listen('audio', a => { snd = a; renderSound(); }).then(loadSound);
-    listen('reminders', r => { reminders = r ?? []; renderReminders(); });
+    listen('audio', setSound).then(loadSound);
+    on('reminders', r => { reminders = r; if (visible()) renderReminders(); });
     (async () => {
-      await listen('timers', t => { timers = t ?? []; renderTimers(); });
+      let received = false;
+      const setTimers = list => {
+        received = true;
+        const next = list.find(t => t.pomodoro) ?? null;
+        if (next?.id !== focusTimer?.id || next?.end !== focusTimer?.end || next?.done !== focusTimer?.done) dismissFocusAlert?.();
+        focusTimer = next;
+        timers = list.filter(t => !t.pomodoro);
+        emit('timers', list);
+        if (visible()) renderTimers();
+      };
+      await listen('timers', setTimers);
       await listen('timer-done', onDone);
-      timers = (await call('get_timers')) ?? []; // after listening: Rust holds finished timers until the page asks
-      renderTimers();
+      const initial = await call('get_timers'); // an event can arrive while fetching an overdue timer
+      if (!received) setTimers(initial ?? []);
     })();
     setInterval(tick, 1000);
   },
   show() {
+    call('set_live_visible', { visible: true });
+    renderMedia();
     renderTimers();
     renderReminders();
     renderStats();
     loadSpecs();
-    loadSound();
-    call('get_reminders').then(r => { if (r) { reminders = r; renderReminders(); } });
-    input.focus();
+    renderSound();
+    if (!snd) loadSound();
+    input.focus({ preventScroll: true });
   },
-  hide() {},
-  onOpen() {},
-  onClose() {},
+  hide() { call('set_live_visible', { visible: false }); },
   keydown,
   dropFiles() {},
   dropText(text) {

@@ -1,6 +1,7 @@
 //! Live: system stats, what's playing (Windows media sessions) and countdown timers.
 
 use super::*;
+use std::sync::Arc;
 use windows::{
     Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager as Smtc,
@@ -45,6 +46,41 @@ pub struct Timer {
     pub end: u64,
     pub left: u64,
     pub done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pomodoro: Option<Pomodoro>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(default)]
+pub(crate) struct FocusPlan {
+    focus: u16,
+    short: u16,
+    long: u16,
+    chime: bool,
+}
+
+impl Default for FocusPlan {
+    fn default() -> Self {
+        Self { focus: 25, short: 5, long: 15, chime: true }
+    }
+}
+
+impl FocusPlan {
+    pub(crate) fn clamp_minutes(&mut self) {
+        self.focus = self.focus.clamp(1, 120);
+        self.short = self.short.clamp(1, 60);
+        self.long = self.long.clamp(1, 60);
+    }
+}
+
+/// The cycle shares the persisted timer clock, pause controls and once-per-second watcher.
+/// A done Pomodoro is a finished break waiting for the user to start the next focus.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Pomodoro {
+    plan: FocusPlan,
+    completed: u8,
+    on_break: bool,
 }
 
 /// Static machine facts for the Live tab.
@@ -96,7 +132,7 @@ pub struct Media {
     position: u64,
     duration: u64,
     /// data:image/… URL, or "" when the app gives none.
-    thumb: String,
+    thumb: Arc<str>,
 }
 
 // ---------- timers ----------
@@ -110,23 +146,38 @@ fn sort(list: &mut [Timer]) {
     list.sort_by_key(|t| (t.done, t.end == 0, if t.end > 0 { t.end } else { t.left }));
 }
 
-/// Mark running timers whose end has passed as done and return them.
+/// Advance each expired timer once. Anchor a break to the scheduled finish so
+/// waking from sleep never grants extra completed rounds or restarts a full break.
 fn finish(list: &mut [Timer], now: u64) -> Vec<Timer> {
     list.iter_mut()
         .filter(|t| !t.done && t.end > 0 && t.end <= now)
         .map(|t| {
-            t.done = true;
+            if let Some(p) = &mut t.pomodoro && !p.on_break {
+                p.completed = p.completed % 4 + 1;
+                p.on_break = true;
+                let minutes = if p.completed == 4 { p.plan.long } else { p.plan.short };
+                t.total = u64::from(minutes) * 60_000;
+                t.end = t.end.saturating_add(t.total);
+            }
+            t.done = t.end <= now;
             t.clone()
         })
         .collect()
 }
 
-/// pause | resume | restart; pause/resume are no-ops when the timer is already in that state.
+/// Pause/resume are idempotent. Only an explicit "next" starts another focus period.
 fn apply(t: &mut Timer, action: &str, now: u64) -> Res<()> {
     match action {
-        "pause" if t.end > 0 && !t.done => (t.left, t.end) = (t.end.saturating_sub(now), 0),
+        "pause" if t.end > now && !t.done => (t.left, t.end) = (t.end - now, 0),
         "resume" if t.end == 0 && !t.done => (t.end, t.left) = (now + t.left, 0),
-        "restart" => (t.end, t.left, t.done) = (now + t.total, 0, false),
+        "restart" if t.pomodoro.is_none() => (t.end, t.left, t.done) = (now + t.total, 0, false),
+        "next" => {
+            let p = t.pomodoro.as_mut().filter(|p| p.on_break).ok_or("No break to finish")?;
+            p.completed %= 4;
+            p.on_break = false;
+            t.total = u64::from(p.plan.focus) * 60_000;
+            (t.end, t.left, t.done) = (now + t.total, 0, false);
+        }
         "pause" | "resume" => {}
         _ => return Err(format!("Unknown timer action: {action}")),
     }
@@ -197,7 +248,26 @@ pub fn add_timer(app: AppHandle, label: String, ms: u64) -> Res<Vec<Timer>> {
     })
 }
 
-/// action: "pause" | "resume" | "restart"
+fn begin_focus(list: &mut Vec<Timer>, plan: FocusPlan, label: &str, now: u64) -> Res<()> {
+    if list.iter().any(|t| t.pomodoro.is_some()) {
+        return Err("A Pomodoro is already on the Live tab".into());
+    }
+    let id = list.iter().map(|t| t.id + 1).max().unwrap_or(0).max(now);
+    let total = u64::from(plan.focus) * 60_000;
+    list.push(Timer {
+        id, label: label.trim().chars().take(120).collect(), total, end: now + total,
+        pomodoro: Some(Pomodoro { plan, ..Default::default() }), ..Default::default()
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn start_focus(app: AppHandle, label: String) -> Res<Vec<Timer>> {
+    let plan = app.state::<Pad>().cfg.lock().unwrap().focus_plan;
+    edit(&app, |list| begin_focus(list, plan, &label, now_ms()))
+}
+
+/// action: "pause" | "resume" | "restart" | "next"
 #[tauri::command]
 pub fn update_timer(app: AppHandle, id: u64, action: String) -> Res<Vec<Timer>> {
     edit(&app, |list| {
@@ -420,7 +490,7 @@ struct MediaWatch {
     last: Media,
     /// title + artist the cached thumbnail belongs to
     key: String,
-    thumb: String,
+    thumb: Arc<str>,
     /// art re-reads left for this track (players publish the art a little after the title)
     tries: u8,
     /// which track's art the page already has (the 1 Hz payload carries it only once)
@@ -454,11 +524,11 @@ impl MediaWatch {
         let (title, artist, album) = (text(p.Title()), text(p.Artist()), text(p.AlbumTitle()));
         let key = format!("{title}\0{artist}");
         if key != self.key {
-            (self.key, self.thumb, self.tries) = (key, String::new(), 0);
+            (self.key, self.thumb, self.tries) = (key, Arc::default(), 0);
         }
         if self.thumb.is_empty() && self.tries < 5 {
             self.tries += 1;
-            self.thumb = thumb(&p).unwrap_or_default();
+            self.thumb = thumb(&p).unwrap_or_default().into();
         }
         let (mut position, mut duration) = (0, 0);
         if let Ok(tl) = s.GetTimelineProperties() {
@@ -492,7 +562,7 @@ impl MediaWatch {
             // an empty thumb with an unchanged title means "keep what you have"
             let art_key = format!("{}\0{}\0{}", m.title, m.artist, !m.thumb.is_empty());
             let fresh = art_key != self.sent_key;
-            let _ = app.emit("media", Media { thumb: if fresh { m.thumb.clone() } else { String::new() }, ..m.clone() });
+            let _ = app.emit("media", Media { thumb: if fresh { m.thumb.clone() } else { Arc::default() }, ..m.clone() });
             if fresh {
                 self.sent_key = art_key;
             }
@@ -530,22 +600,42 @@ pub async fn media_control(app: AppHandle, action: String) -> Res<()> {
 
 // ---------- the 1 Hz watcher ----------
 
+#[tauri::command]
+pub fn set_live_visible(st: State<Pad>, visible: bool) {
+    st.live_visible.store(visible, Relaxed);
+}
+
 /// 1 Hz: emits "stats", "media" (when it changes) and "timers"/"timer-done".
 pub(crate) fn watch(app: AppHandle) {
     unsafe { let _ = RoInitialize(RO_INIT_MULTITHREADED); }
     // ponytail: adapters enumerated once; a GPU hot-plug needs a restart
-    let gpus = adapters();
-    let (mut cpu, mut net, mut media) = (cpu_times(), octets(), MediaWatch::default());
+    let st = app.state::<Pad>();
+    let mut gpus = None;
+    let (mut cpu, mut net, mut media) = (None, None, MediaWatch::default());
+    let mut last_power = None;
     let mut at = Instant::now();
     loop {
         thread::sleep(Duration::from_secs(1));
         finish_due(&app);
+        let visible = st.open.load(Relaxed) && st.live_visible.load(Relaxed);
+        if visible || st.cfg.lock().unwrap().pill_activities {
+            media.tick(&app);
+        }
+        let (battery, charging) = power();
+        if last_power != Some((battery, charging)) {
+            let _ = app.emit("power", serde_json::json!({ "battery": battery, "charging": charging }));
+            last_power = Some((battery, charging));
+        }
+        if !visible {
+            (cpu, net) = (None, None);
+            continue;
+        }
         let dt = at.elapsed().as_secs_f64().max(0.001);
         at = Instant::now();
         let (c, n) = (cpu_times(), octets());
         let rate = |a: u64, b: u64| (b.saturating_sub(a) as f64 / dt) as u64;
         let mem = memory();
-        let (battery, charging) = power();
+        let (disk_used, disk_total) = disk().unwrap_or_default();
         let stats = Stats {
             cpu: match (cpu, c) {
                 (Some((i0, t0)), Some((i1, t1))) if t1 > t0 => (100. * (1. - (i1 - i0) as f64 / (t1 - t0) as f64)).clamp(0., 100.),
@@ -553,7 +643,7 @@ pub(crate) fn watch(app: AppHandle) {
             },
             mem_used: mem.map_or(0, |m| m.ullTotalPhys - m.ullAvailPhys),
             mem_total: mem.map_or(0, |m| m.ullTotalPhys),
-            gpus: gpus
+            gpus: gpus.get_or_insert_with(adapters)
                 .iter()
                 .map(|(name, dedicated, a)| {
                     let v = vram(a);
@@ -564,8 +654,8 @@ pub(crate) fn watch(app: AppHandle) {
                     }
                 })
                 .collect(),
-            disk_used: disk().map_or(0, |d| d.0),
-            disk_total: disk().map_or(0, |d| d.1),
+            disk_used,
+            disk_total,
             net_down: match (net, n) { (Some((i0, _)), Some((i1, _))) => rate(i0, i1), _ => 0 },
             net_up: match (net, n) { (Some((_, o0)), Some((_, o1))) => rate(o0, o1), _ => 0 },
             battery,
@@ -574,13 +664,57 @@ pub(crate) fn watch(app: AppHandle) {
         };
         (cpu, net) = (c, n);
         let _ = app.emit("stats", &stats);
-        media.tick(&app);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pomodoro_cycle_and_long_break() {
+        let mut list = vec![];
+        begin_focus(&mut list, FocusPlan::default(), "  Draft  ", 100).unwrap();
+        assert_eq!(list[0].label, "Draft");
+        assert!(begin_focus(&mut list, FocusPlan::default(), "", 200).is_err());
+        for round in 1..=5 {
+            let end = list[0].end;
+            assert_eq!(list[0].total, 25 * 60_000);
+            assert!(finish(&mut list, end - 1).is_empty());
+            assert_eq!(finish(&mut list, end).len(), 1);
+            let rest = list[0].pomodoro.as_ref().unwrap();
+            assert!(rest.on_break && !list[0].done);
+            assert_eq!(rest.completed, if round == 5 { 1 } else { round });
+            let rest_end = end + if round == 4 { 15 } else { 5 } * 60_000;
+            assert_eq!(list[0].end, rest_end);
+            assert_eq!(finish(&mut list, rest_end).len(), 1);
+            assert!(list[0].done && finish(&mut list, rest_end + 9_000_000).is_empty());
+            apply(&mut list[0], "next", rest_end + 9_000_000).unwrap();
+            assert!(!list[0].done && !list[0].pomodoro.as_ref().unwrap().on_break);
+            assert!(apply(&mut list[0], "next", rest_end + 9_000_000).is_err());
+        }
+    }
+
+    #[test]
+    fn pomodoro_survives_pause_reload_sleep_and_skipping_a_break() {
+        let mut list: Vec<Timer> = serde_json::from_str(r#"[{"id":1,"end":50,"total":20}]"#).unwrap();
+        let plan = FocusPlan { focus: 1, short: 2, long: 3, chime: false };
+        begin_focus(&mut list, plan, "", 1_000).unwrap();
+        apply(&mut list[1], "pause", 11_000).unwrap();
+        let mut list: Vec<Timer> = serde_json::from_slice(&serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(finish(&mut list, 90_000).len(), 1);
+        assert!(list[0].done && list[0].pomodoro.is_none());
+        assert_eq!(list[1].left, 50_000);
+        apply(&mut list[1], "resume", 100_000).unwrap();
+        assert_eq!(finish(&mut list, 160_000).len(), 1);
+        assert_eq!(list[1].end, 270_000);
+        apply(&mut list[1], "next", 170_000).unwrap();
+        assert_eq!(list[1].end, 230_000);
+        assert_eq!(finish(&mut list, 900_000).len(), 1);
+        assert!(list[1].done);
+        assert_eq!(list[1].pomodoro.as_ref().unwrap().completed, 2);
+        assert!(finish(&mut list, 1_000_000).is_empty());
+    }
 
     #[test]
     fn timer_lifecycle() {

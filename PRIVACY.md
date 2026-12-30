@@ -1,6 +1,6 @@
 # Vera Crashpad privacy policy
 
-Last updated: 11 October 2026
+Last updated: 21 December 2026
 Applies to: Vera Crashpad (crashpad) for Windows, published by Page011
 Contact: https://github.com/Page011/crashpad/issues
 
@@ -17,9 +17,20 @@ To do its job, the app saves these on your own PC and nowhere else:
 - Clipboard history: text, images and file references you copy. Copies from password managers
   are skipped.
 - Notes, as Markdown files in `Documents\crashpad`.
-- Reminders, timers, the list of files parked on the Shelf (references, not copies) and your
+- Reminders, timers including the current Pomodoro round and optional task name, the list of files parked on the Shelf (references, not copies) and your
   settings.
-- Marked-up screenshots and zips, but only when you choose to save one.
+- Marked-up screenshots, zips and converted files when you choose to save them. Conversion runs
+  locally and saves copies in Downloads.
+
+Favourites and their names follow your clipboard history settings. Copying a screenshot path puts
+the full file path on the clipboard. A pinned screenshot displays the existing file until closed.
+The colour picker samples pixels under the pointer and shows nearby pixels when zoomed in.
+It only copies the selected colour code.
+
+When you open or refresh Downloads, the app reads file names, sizes and dates in your Windows
+Downloads folder. It does not read your browser history or keep a separate download log. The
+calculator keeps the last 12 calculations in memory until you clear them or quit. Results you copy
+follow your clipboard history settings.
 
 It reads your Screenshots folder to show it, and reads system information (what's playing, CPU,
 memory, battery, volume) to show on the Live tab. Text recognition (OCR) uses Windows' built-in

@@ -1,6 +1,7 @@
 //! Clipboard history: text, images and file lists; pinned clips; kept across restarts.
 
 use super::*;
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// One clipboard history entry. `kind` is "text" | "image" | "files".
@@ -16,6 +17,8 @@ pub struct Clip {
     /// Absolute path of the saved PNG (kind "image").
     pub image: String,
     pub pinned: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub favorite_label: String,
     /// ms since the Unix epoch when it was (last) copied.
     pub time: u64,
 }
@@ -46,6 +49,7 @@ fn push(clips: &mut Vec<Clip>, mut clip: Clip, max: usize) -> Vec<Clip> {
         Some(i) => {
             let old = clips.remove(i);
             (clip.id, clip.pinned) = (old.id, old.pinned);
+            clip.favorite_label = old.favorite_label;
         }
         None => clip.id = clips.iter().map(|c| c.id + 1).max().unwrap_or(0).max(now_ms()),
     }
@@ -68,14 +72,25 @@ fn evict(clips: &mut Vec<Clip>, max: usize) -> Vec<Clip> {
 
 /// Change the history (`f` gets it and the limit, and returns the clips it dropped), then publish:
 /// emit it, delete dropped image files, save.
-// ponytail: emits and saves the whole list each time; send deltas if big histories of huge texts get slow.
-fn edit(app: &AppHandle, f: impl FnOnce(&mut Vec<Clip>, usize) -> Vec<Clip>) {
+fn edit(app: &AppHandle, copied: bool, f: impl FnOnce(&mut Vec<Clip>, usize) -> Vec<Clip>) {
     let st = app.state::<Pad>();
-    let max = st.cfg.lock().unwrap().clipboard_max as usize;
+    let (max, peek) = {
+        let c = st.cfg.lock().unwrap();
+        (c.clipboard_max as usize, c.peek)
+    };
     let gone = {
         let mut clips = st.clips.lock().unwrap();
+        let old = clips.first().map(|c| c.id);
         let gone = f(&mut clips, max);
-        let _ = app.emit("clips", &*clips);
+        // Hidden tabs need only the peek, never a second copy of the entire history.
+        let fresh = clips.first().filter(|c| copied && peek && Some(c.id) != old);
+        let preview = fresh.map(|c| match c.kind.as_str() {
+            "image" => "Image".into(),
+            "files" if c.files.len() == 1 => Path::new(&c.files[0]).file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            "files" => format!("{} files", c.files.len()),
+            _ => c.text.chars().take(200).collect(),
+        });
+        let _ = app.emit("clips", preview);
         gone
     };
     let dir = images_dir(app);
@@ -90,7 +105,7 @@ fn edit(app: &AppHandle, f: impl FnOnce(&mut Vec<Clip>, usize) -> Vec<Clip>) {
 
 /// Record a clip as just copied.
 fn add(app: &AppHandle, clip: Clip) {
-    edit(app, |clips, max| push(clips, Clip { time: now_ms(), ..clip }, max));
+    edit(app, true, |clips, max| push(clips, Clip { time: now_ms(), ..clip }, max));
 }
 
 /// Write the history to disk off the calling thread, or delete it when history isn't kept. Writes
@@ -134,8 +149,9 @@ pub(crate) fn load(app: &AppHandle) {
     let ours = |p: &str| Path::new(p).parent() == Some(dir.as_path());
     clips.retain(|c| c.kind != "image" || (ours(&c.image) && Path::new(&c.image).is_file()));
     evict(&mut clips, max);
+    let images: HashSet<_> = clips.iter().filter(|c| c.kind == "image").map(|c| Path::new(&c.image)).collect();
     for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-        if !clips.iter().any(|c| Path::new(&c.image) == e.path()) {
+        if !images.contains(e.path().as_path()) {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -144,7 +160,7 @@ pub(crate) fn load(app: &AppHandle) {
 
 /// Apply the settings now: the history limit, and keeping (or deleting) the saved file.
 pub(crate) fn trim(app: &AppHandle) {
-    edit(app, evict);
+    edit(app, false, evict);
 }
 
 // ---------- watching the clipboard ----------
@@ -334,8 +350,8 @@ fn paste_back(app: &AppHandle) {
 // ---------- commands ----------
 
 #[tauri::command]
-pub fn get_clips(st: State<Pad>) -> Vec<Clip> {
-    st.clips.lock().unwrap().clone()
+pub async fn get_clips(app: AppHandle) -> Vec<Clip> {
+    app.state::<Pad>().clips.lock().unwrap().clone()
 }
 
 /// Put a clip back on the clipboard (and on top of the history); with `paste`, also close the
@@ -370,9 +386,16 @@ pub fn copy_text(app: AppHandle, text: String) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn pin_clip(app: AppHandle, id: u64, pinned: bool) -> Res<()> {
-    edit(&app, |clips, max| {
-        clips.iter_mut().filter(|c| c.id == id).for_each(|c| c.pinned = pinned);
+pub fn pin_clip(app: AppHandle, id: u64, pinned: bool, label: Option<String>) -> Res<()> {
+    edit(&app, false, |clips, max| {
+        if let Some(c) = clips.iter_mut().find(|c| c.id == id) {
+            c.pinned = pinned;
+            if !pinned {
+                c.favorite_label.clear();
+            } else if let Some(label) = label {
+                c.favorite_label = label.trim().chars().take(100).collect();
+            }
+        }
         evict(clips, max) // unpinning can take the history over the limit
     });
     Ok(())
@@ -380,14 +403,14 @@ pub fn pin_clip(app: AppHandle, id: u64, pinned: bool) -> Res<()> {
 
 #[tauri::command]
 pub fn remove_clip(app: AppHandle, id: u64) -> Res<()> {
-    edit(&app, |clips, _| clips.extract_if(.., |c| c.id == id).collect());
+    edit(&app, false, |clips, _| clips.extract_if(.., |c| c.id == id).collect());
     Ok(())
 }
 
 /// Remove every clip except pinned ones.
 #[tauri::command]
 pub fn clear_clips(app: AppHandle) -> Res<()> {
-    edit(&app, |clips, _| clips.extract_if(.., |c| !c.pinned).collect());
+    edit(&app, false, |clips, _| clips.extract_if(.., |c| !c.pinned).collect());
     Ok(())
 }
 
@@ -405,10 +428,12 @@ mod tests {
         }
         let b = clips[1].id;
         clips[1].pinned = true;
+        clips[1].favorite_label = "Greeting #work".into();
         // copying "b" again moves it up with its id and pin, no duplicate
         push(&mut clips, Clip { time: 7, ..text("b") }, 3);
         assert_eq!(texts(&clips), ["b", "c", "a"]);
         assert_eq!((clips[0].id, clips[0].pinned, clips[0].time), (b, true, 7));
+        assert_eq!(clips[0].favorite_label, "Greeting #work");
         // same text as a file list is a different clip; the oldest unpinned falls off, pinned stay
         let files = Clip { kind: "files".into(), files: vec!["C:\\b".into()], ..Default::default() };
         let gone = push(&mut clips, files, 2);

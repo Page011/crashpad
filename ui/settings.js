@@ -64,7 +64,7 @@ function range(k, label, min, max, step, fmt, opts) {
 
 function toggle(k, label, opts) {
   const id = 'set-' + k;
-  const el = h('input.switch', { type: 'checkbox', role: 'switch', id, onchange: () => set({ [k]: el.checked }) });
+  const el = h('input.switch', { type: 'checkbox', role: 'switch', id, onchange: () => shell.setConfig({ [k]: el.checked }, k === 'autostart' ? 0 : 300) });
   syncers.push(c => (el.checked = !!c[k]));
   return row(label, el, { id, ...opts });
 }
@@ -78,6 +78,30 @@ function text(k, label, opts = {}) {
   });
   syncers.push(c => document.activeElement !== el && (el.value = c[k] ?? ''));
   return row(label, opts.extra ? h('div.set-inline', {}, el, opts.extra) : el, { id, ...opts });
+}
+
+let displaySelect;
+function displayPicker() {
+  displaySelect = h('select#set-monitor', { onchange: () => {
+    const { monitor = '', monitorDocks = {}, edge, offset, gap } = state.cfg;
+    const next = displaySelect.value;
+    shell.setConfig({
+      monitor: next,
+      monitorDocks: { ...monitorDocks, [monitor]: { edge, offset, gap } },
+      ...monitorDocks[next],
+    }, 0);
+  } });
+  syncers.push(c => displaySelect.value = c.monitor ?? '');
+  return row('Display', displaySelect, { id: 'set-monitor', hint: 'Each display remembers its edge, position and gap.' });
+}
+
+async function refreshDisplays() {
+  const displays = await call('list_monitors') ?? [];
+  const current = state.cfg.monitor ?? '';
+  if (current && !displays.some(d => d.id === current)) displays.push({ id: current, label: 'Disconnected · using primary' });
+  displaySelect.replaceChildren(h('option', { value: '' }, 'Primary display'),
+    ...displays.map(d => h('option', { value: d.id }, d.label)));
+  displaySelect.value = current;
 }
 
 function select(k, label, options, opts) {
@@ -158,7 +182,7 @@ function shortcuts() {
   return [
     h('div.set-row', {}, h('span.set-label', {}, 'Open / close from anywhere'), h('span.keys', {}, hot)),
     h('div.set-row', {}, h('span.set-label', {}, 'Quick capture from anywhere'), h('span.keys', {}, cap)),
-    k(['Ctrl', 'K'], 'Command palette'), k(['Esc'], 'Close the panel'), k(['Ctrl', '1…7'], 'Jump to a tab'), k(['Ctrl', 'Shift', 'P'], 'Pin the panel open'), k(['Ctrl', 'Tab'], 'Next tab'),
+    k(['Ctrl', 'K'], 'Command palette'), k(['Esc'], 'Close the panel'), k(['Ctrl', '1…9'], 'Jump to a tab'), k(['Ctrl', 'Shift', 'P'], 'Pin the panel open'), k(['Ctrl', 'Tab'], 'Next tab'),
     k(['F11'], 'Pop out / dock back'),
   ];
 }
@@ -166,6 +190,78 @@ function shortcuts() {
 // ---------- the tab ----------
 
 let scroller, nav, groups;
+
+function tutorial() {
+  const steps = [
+    ['Open the island', 'sidebar', c => [
+      `Press ${c.hotkey} from any app. Esc closes the panel and returns you to your work.`,
+      c.hoverOpen && c.dockStyle !== 'invisible' ? `Or rest the pointer on the island for ${c.hoverDelayMs} ms. Move away to close it before clicking in.` : 'Turn on hover in Behaviour and choose a visible dock to open with the pointer.',
+      c.slam ? 'For a faster shortcut, push the mouse past the screen edge by the island.' : 'You can also enable edge slams in Behaviour.',
+    ]],
+    ['Make it yours', 'sparkle', () => [
+      'Pick a colour preset in Theme below. Dock changes the display, edge, shape and panel size. Motion controls how it opens.',
+      'Use Behaviour to adjust hover delay, keyboard shortcuts and which tab opens first.',
+      'Pin the panel with Ctrl+Shift+P, or press F11 to turn it into a resizable window.',
+    ]],
+    ['Find and capture', 'command', c => [
+      'Press Ctrl+K and type a note title or a command like “timer 10m tea”. Try Ctrl+8 for the calculator.',
+      c.captureHotkey ? `Press ${c.captureHotkey} anywhere to jot a line in Inbox or set a reminder.` : 'Set a quick capture hotkey in Behaviour to jot a line in Inbox from any app.',
+      'Star a clip to keep it in Favourites. Right-click to name it, add #tags or transform it. You can turn off saved history in Clipboard settings.',
+    ]],
+    ['Work with files', 'folder', () => [
+      'Open Downloads with Ctrl+9. Use + to park a file on the Shelf, then press C to convert images or PDFs.',
+      'In Shots, click to copy the image, right-click to copy its path or press P to pin it on top. Edit saves a new PNG.',
+      'Return here any time with Ctrl+7 and choose Tutorial.',
+    ]],
+  ];
+  let index = 0;
+  const count = h('span.muted'), title = h('strong'), text = h('div', { 'aria-live': 'polite' });
+  const back = h('button.chip', { onclick: () => { index--; render(); } }, 'Back');
+  const collapse = () => {
+    index = 0;
+    shell.setConfig({ tutorialCollapsed: true }, 0);
+    scroller.scrollTop = 0;
+    mini.focus({ preventScroll: true });
+  };
+  const next = h('button.btn', { onclick: () => {
+    if (index === steps.length - 1) {
+      collapse();
+      return shell.showTab(state.cfg.defaultTab === 'last' ? state.cfg.lastTab : state.cfg.defaultTab);
+    }
+    index++;
+    render();
+  } });
+  const skip = h('button.chip', { onclick: collapse }, 'Skip');
+  const mini = h('button.set-tour-mini', { type: 'button', onclick: () => {
+    shell.setConfig({ tutorialCollapsed: false }, 0);
+    next.focus({ preventScroll: true });
+  } }, h('span', { html: icon('list') }), 'Replay tutorial', h('span', { html: icon('chevron-down') }));
+  const tour = h('div.set-tour', {}, h('div', {}, title, count), text, h('div', {}, skip, back, next));
+  const section = group('tutorial', 'Tutorial', 'list', mini, tour);
+  const heading = section.querySelector('h3');
+  function render() {
+    const [name, ic, lines] = steps[index];
+    count.textContent = `${index + 1} / ${steps.length}`;
+    title.replaceChildren(h('span', { html: icon(ic) }), name);
+    text.replaceChildren(...lines(state.cfg).map(line => h('p', {}, line)));
+    back.disabled = !index;
+    skip.hidden = index === steps.length - 1;
+    next.textContent = skip.hidden ? 'Get started' : 'Next';
+  }
+  let previous;
+  syncers.push(c => {
+    mini.hidden = !c.tutorialCollapsed;
+    tour.hidden = heading.hidden = !!c.tutorialCollapsed;
+    if (tour.hidden) {
+      previous = null;
+      return;
+    }
+    const key = [c.hotkey, c.captureHotkey, c.hoverOpen, c.hoverDelayMs, c.dockStyle, c.slam].join();
+    if (key !== previous) render();
+    previous = key;
+  });
+  return section;
+}
 
 function spy() {
   const top = scroller.scrollTop + 32, end = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
@@ -181,6 +277,7 @@ export default {
   mount(pane) {
     const side = c => !c.edge.includes('-');
     groups = [
+      tutorial(),
       group('theme', 'Theme', 'sparkle',
         row('Presets', swatches()),
         choices('material', 'Material', [['opaque', 'Opaque'], ['translucent', 'Translucent'], ['frosted', 'Frosted'], ['glass', 'Liquid glass']],
@@ -192,6 +289,7 @@ export default {
         text('font', 'Font', { list: 'set-fonts', placeholder: 'Any installed font' }),
         range('fontSize', 'Text size', 11, 20, 1, px)),
       group('dock', 'Dock', 'sidebar',
+        displayPicker(),
         edgePicker(),
         styleCards(),
         range('offset', 'Position along the edge', 0, 100, 1, v => `${v}%`, { when: side }),
@@ -207,9 +305,11 @@ export default {
       group('behaviour', 'Behaviour', 'settings',
         text('hotkey', 'Hotkey', { placeholder: 'Alt+C', hint: 'e.g. Alt+C, Ctrl+Shift+Space' }),
         text('captureHotkey', 'Quick capture hotkey', { placeholder: 'Off', hint: 'A note, reminder or timer from anywhere; empty = off' }),
-        select('defaultTab', 'Open to', [['last', 'Last used tab'], ['clipboard', 'Clipboard'], ['notes', 'Notes'], ['shots', 'Screenshots'], ['reminders', 'Reminders'], ['shelf', 'Shelf'], ['live', 'Live']]),
+        select('defaultTab', 'Open to', [['last', 'Last used tab'], ...shell.shortcuts.filter(m => m.id !== 'settings').map(m => [m.id, m.label])]),
         toggle('shakeOpen', 'Shake a file you are dragging to open the Shelf'),
         toggle('pillActivities', 'Show music, timers and the next reminder on the pill'),
+        toggle('hoverOpen', 'Open on hover', { hint: 'Rest the pointer on the visible island without clicking' }),
+        range('hoverDelayMs', 'Hover delay', 100, 2000, 50, ms, { when: c => c.hoverOpen }),
         toggle('slam', 'Open when the mouse slams the edge'),
         select('slamZone', 'Slam zone', [['panel', 'Along the panel'], ['edge', 'The whole edge']], { when: c => c.slam }),
         range('slamPush', 'Slam strength', 0, 1500, 10, v => (v ? v : 'just touch'), { when: c => c.slam }),
@@ -234,7 +334,7 @@ export default {
         text('screenshotsDir', 'Screenshots folder', { extra: iconBtn('folder', 'Open screenshots folder', () => call('open_shots_dir')) }),
         row('Settings file', h('button.chip', { type: 'button', onclick: () => call('open_config_dir') }, 'Open config folder'))),
       group('startup', 'Startup', 'power',
-        toggle('autostart', 'Launch at login'),
+        toggle('autostart', 'Launch at login', { hint: 'If you moved crashpad, turn this off and on to update the path.' }),
         row('Quit', quitButton())),
       group('keys', 'Shortcuts', 'list', ...shortcuts()),
     ];
@@ -249,7 +349,7 @@ export default {
       type: 'button', dataset: { go: g.dataset.g },
       onclick: () => {
         scroller.scrollTo({ top: g.offsetTop, behavior: 'smooth' }); // not scrollIntoView: it would shift the island too
-        g.querySelector('input, select, button')?.focus({ preventScroll: true });
+        g.querySelector('input, select, button:not([hidden], :disabled)')?.focus({ preventScroll: true });
       },
     }, g.querySelector('h3').textContent)));
     scroller = h('div.set-scroll.scroll', { tabindex: '-1', onscroll: spy }, groups);
@@ -260,6 +360,7 @@ export default {
 
   show() {
     sync();
+    refreshDisplays();
     if (!scroller.contains(document.activeElement)) scroller.focus({ preventScroll: true }); // arrows/PgDn scroll
     spy();
   },

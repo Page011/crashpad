@@ -9,7 +9,21 @@ section[data-pane="shots"] .mk.mk-out { animation: mk-out .18s var(--ease) both;
 @keyframes mk-in { from { opacity: 0; scale: .97; translate: 0 8px; } }
 @keyframes mk-out { to { opacity: 0; scale: .98; } }
 
-.mk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.mk-bar, .mk-options { display: flex; align-items: center; gap: 8px; flex: none; overflow-x: auto; padding: 3px; scrollbar-width: thin; }
+.mk-options { font-size: .82em; color: var(--muted); }
+.mk-options input.mk-label { flex: 1; min-width: 142px; padding-block: 3px; color: var(--fg); }
+.mk-hint { flex: 1; }
+.mk-dim { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mk-bar .btn { white-space: nowrap; }
+@container pane (max-width: 495px) {
+  .mk-bar { flex-wrap: wrap; gap: 3px; }
+  .mk-options { flex-wrap: wrap; gap: 6px; }
+  .mk-hint { flex-basis: 55%; }
+}
+@container pane (max-height: 245px) {
+  .mk-bar, .mk-options { flex-wrap: nowrap; }
+  .mk-hint, .mk-dim { display: none; }
+}
 .mk-group { display: flex; align-items: center; gap: 2px; }
 .mk-spacer { flex: 1; }
 .mk .icon-btn { width: 26px; height: 26px; }
@@ -37,5 +51,4 @@ section[data-pane="shots"] .mk.mk-out { animation: mk-out .18s var(--ease) both;
   background: repeating-conic-gradient(var(--surface) 0 25%, var(--surface-2) 0 50%) 50% / 16px 16px;
   box-shadow: 0 12px 30px -10px rgb(0 0 0 / .6), 0 0 0 1px var(--line);
 }
-.mk-fit img, .mk-fit canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-.mk-fit img { pointer-events: none; -webkit-user-drag: none; }
+.mk-fit canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }

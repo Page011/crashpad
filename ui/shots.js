@@ -1,5 +1,4 @@
-// Screenshots tab: big, crisp previews of the screenshots folder. Click copies, right-click
-// quick-looks, click-and-drag drops the real file into any app, paste / drop adds images.
+// Click copies the image, right-click copies its path, Space opens Quick Look.
 // The ⋯ button (or Shift+F10) has the rest: mark up (M), copy text (T), open, show in Explorer.
 import { state, on, h, icon, iconBtn, clamp, call, toast, assetUrl, ago, shell, menu } from './core.js';
 import { openMarkup } from './markup.js';
@@ -7,7 +6,7 @@ import { copyTextFrom } from './ocr.js';
 
 const cfg = () => state.cfg;
 const MOVES = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
-let pane, strip, slider, layoutBtn, fitBtn, look, lookImg, lookCap;
+let pane, strip, slider, layoutBtn, fitBtn, editBtn, look, lookImg, lookCap, loadId = 0;
 let shots = [], tiles = [], sel = 0, first = true, dir;
 let lookAt = -1, anims = []; // quick look: index shown (-1 closed), running zoom animations
 let noClick = false, dragging = 0;
@@ -33,10 +32,14 @@ function fitRect(r, w, hgt) {
 // ---------- list ----------
 /** Refresh from disk; `want` (a file name) gets selected, e.g. a just-saved marked copy. */
 async function load(want) {
+  const id = ++loadId;
+  await shell.flushConfig('screenshotsDir');
+  if (id !== loadId) return;
   const list = await call('list_shots');
-  if (!list) return;
+  if (!list || id !== loadId) return;
+  editBtn.disabled = !list.length;
   const key = s => s.path + '|' + s.modified;
-  if (!first && list.map(key).join() === shots.map(key).join()) return captions();
+  if (!first && list.length === shots.length && list.every((s, i) => key(s) === key(shots[i]))) return captions();
   closeLook(true); // indexes are about to shift
   const selName = shots[sel]?.name, old = new Map(tiles.map(t => [t.dataset.key, t]));
   let born = 0, firstNew = -1;
@@ -66,7 +69,7 @@ function tile(s, key) {
   const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', draggable: 'false', src: assetUrl(s.path) });
   return h('figure.tile', {
     role: 'option', 'aria-label': s.name, dataset: { key },
-    title: `${s.name}\nClick: copy · Right-click: quick look · Drag: drop into any app · Double-click: open · M: mark up`,
+    title: `${s.name}\nClick: copy · Right-click: copy path · Space: Quick Look · P: pin · Drag: drop into any app · Double-click: open · M: edit`,
   }, img, h('figcaption'), h('span.badge', { html: icon('check') }), moreBtn('more'));
 }
 
@@ -107,7 +110,10 @@ function shotMenu(i, at) {
   strip.focus({ preventScroll: true }); // not the clicked ⋯: Enter / Space afterwards must act on the selection
   menu([
     { label: 'Copy', icon: 'copy', kbd: 'Enter', run: () => copy(i, lookAt === i ? look : tiles[i]) },
-    { label: 'Mark up', icon: 'pen', kbd: 'M', run: () => openMarkup(s) },
+    { label: 'Copy path', icon: 'file', kbd: 'Right-click', run: () => copyPath(s) },
+    { label: 'Pin on top', icon: 'pin', kbd: 'P', run: () => pin(s) },
+    lookAt < 0 && { label: 'Quick Look', icon: 'eye', kbd: 'Space', run: () => openLook(i) },
+    { label: 'Edit photo', icon: 'pen', kbd: 'M', run: () => openMarkup(s) },
     { label: 'Copy text', icon: 'scan-text', kbd: 'T', run: () => copyTextFrom(s.path) },
     'sep',
     { label: 'Open', icon: 'expand', kbd: 'O', run: () => call('open_shot', { name: s.name }) },
@@ -118,6 +124,12 @@ function shotMenu(i, at) {
 const markupEl = () => pane.querySelector('.mk:not(.mk-out)');
 
 // ---------- actions ----------
+async function copyPath(s) {
+  if (s && (await call('copy_text', { text: s.path })) !== undefined) toast('Path copied');
+}
+
+const pin = s => call('pin_shot', { name: s.name });
+
 async function copy(i, fx = tiles[i]) {
   const s = shots[i];
   if (s && (await call('copy_image', { name: s.name })) !== undefined) play(fx, 'copied');
@@ -259,7 +271,6 @@ function applyCfg() {
 
 function setCfg(patch) {
   shell.setConfig(patch);
-  applyCfg();
   if (!('shotSize' in patch)) strip.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' });
   tiles[sel]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
@@ -278,9 +289,11 @@ export default {
     slider = h('input', { type: 'range', min: 120, max: 560, step: 10, 'aria-label': 'Preview size', oninput: () => setSize(+slider.value) });
     layoutBtn = iconBtn('grid', 'Layout', () => setCfg({ shotLayout: cfg().shotLayout === 'row' ? 'grid' : 'row' }));
     fitBtn = iconBtn('shrink', 'Fit', () => setCfg({ shotFit: cfg().shotFit === 'cover' ? 'contain' : 'cover' }));
+    editBtn = h('button.chip', { disabled: true, title: 'Edit selected photo (M)', onclick: () => shots[sel] && openMarkup(shots[sel]) },
+      h('span', { html: icon('pen') }), 'Edit');
     const bar = h('div.toolbar.shots-bar', {},
       h('label.size', { title: 'Preview size (Ctrl+wheel)' }, h('span', { html: icon('image') }), slider),
-      layoutBtn, fitBtn,
+      layoutBtn, fitBtn, editBtn,
       h('button.chip.snip', { type: 'button', title: 'Snip a screenshot (S)', onclick: snip }, h('span', { html: icon('scissors') }), h('span.lbl', {}, 'Snip')),
       iconBtn('folder', 'Open screenshots folder', () => call('open_shots_dir')));
 
@@ -301,7 +314,8 @@ export default {
     strip.addEventListener('dblclick', e => at(e) >= 0 && !e.target.closest('.more') && call('open_shot', { name: shots[at(e)].name }));
     strip.addEventListener('contextmenu', e => {
       e.preventDefault();
-      if (at(e) >= 0) openLook(at(e));
+      const i = at(e);
+      if (i >= 0) e.shiftKey ? openLook(i) : copyPath(shots[i]);
     });
     strip.addEventListener('wheel', e => {
       const d = e.deltaY * (e.deltaMode ? 40 : 1);
@@ -319,7 +333,7 @@ export default {
     lookCap = h('div.ql-cap');
     look = h('div.ql', {
       hidden: true,
-      title: 'Click: copy · Drag: drop into any app · ←/→: browse · M: mark up · Right-click / Esc: close',
+      title: 'Click: copy · Right-click: copy path · Drag: drop into any app · ←/→: browse · P: pin · Esc: close',
       onclick: e => {
         if (e.target.closest('button')) return;
         if (noClick) return void (noClick = false);
@@ -327,7 +341,8 @@ export default {
       },
       oncontextmenu: e => {
         e.preventDefault();
-        closeLook();
+        if (e.shiftKey) closeLook();
+        else copyPath(shots[lookAt]);
       },
     }, h('div.ql-dim'), lookImg, lookCap, h('span.badge', { html: icon('check') }),
       iconBtn('chevron-left', 'Previous (←)', () => step(-1), 'ql-prev'),
@@ -356,7 +371,6 @@ export default {
     (markupEl() ?? strip).focus({ preventScroll: true });
   },
   hide() { closeLook(true) },
-  onOpen() { if (visible()) load() },
   onClose() { closeLook(true) },
 
   keydown(e) {
@@ -377,6 +391,7 @@ export default {
     else if (key === 'o' && s) call('open_shot', { name: s.name });
     else if (key === 'r' && s) call('reveal_shot', { name: s.name });
     else if (key === 'm' && s) openMarkup(s);
+    else if (key === 'p' && s) { if (!e.repeat) pin(s); }
     else if (key === 't' && s) copyTextFrom(s.path);
     else if ((k === 'ContextMenu' || (k === 'F10' && e.shiftKey)) && s)
       shotMenu(sel, looking ? look.querySelector('.ql-more') : tiles[sel].querySelector('.more'));

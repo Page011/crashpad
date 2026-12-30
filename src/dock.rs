@@ -17,6 +17,10 @@ pub(crate) struct Rect {
 }
 
 impl Rect {
+    fn child(&self, [x, y, w, h]: [f64; 4]) -> Self {
+        Self { x: self.x + x, y: self.y + y, w, h }
+    }
+
     fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
@@ -101,14 +105,44 @@ pub(crate) fn layout(c: &Config, mon: Rect, work: Rect, s: f64) -> (Rect, Geo) {
     (geo.win, geo)
 }
 
-/// Dock the window to the primary monitor according to the config. No-op while popped out.
-// ponytail: primary monitor only; add a "monitor" setting if multi-screen users ask.
+#[derive(Serialize)]
+pub struct DisplayChoice {
+    id: String,
+    label: String,
+}
+
+#[tauri::command]
+pub fn list_monitors(app: AppHandle) -> Res<Vec<DisplayChoice>> {
+    let monitors = app.available_monitors().map_err(err)?;
+    Ok(monitors.iter().filter_map(|m| {
+        let id = m.name()?.clone();
+        let display = id.strip_prefix(r"\\.\DISPLAY").unwrap_or(&id);
+        let size = m.size();
+        let label = format!("Display {display} · {}×{}", size.width, size.height);
+        Some(DisplayChoice { id, label })
+    }).collect())
+}
+
+// Keep the saved display name when a laptop is unplugged. The geometry watcher
+// moves the island back when Windows reports that display again.
+fn dock_monitor(app: &AppHandle) -> tauri::Result<Option<tauri::Monitor>> {
+    let id = app.state::<Pad>().cfg.lock().unwrap().monitor.clone();
+    if !id.is_empty()
+        && let Ok(monitors) = app.available_monitors()
+        && let Some(m) = monitors.into_iter().find(|m| m.name() == Some(&id))
+    {
+        return Ok(Some(m));
+    }
+    app.primary_monitor()
+}
+
+/// Dock to the selected display. No-op while popped out.
 pub(crate) fn place(app: &AppHandle) -> tauri::Result<()> {
     if app.state::<Pad>().detached.load(Relaxed) {
         return Ok(()); // the user placed the floating window; the monitor tick must not dock it
     }
     let w = main_window(app);
-    let Some(m) = app.primary_monitor()? else { return Ok(()) };
+    let Some(m) = dock_monitor(app)? else { return Ok(()) };
     let (pos, size, wa) = (m.position(), m.size(), m.work_area());
     let mon = Rect { x: pos.x as f64, y: pos.y as f64, w: size.width as f64, h: size.height as f64 };
     let work = Rect {
@@ -173,10 +207,13 @@ pub(crate) fn foreground() -> isize {
 /// Ground truth for "the panel has keyboard focus". Tauri's Focused events for a single-webview
 /// window are synthesized from WebView2 Got/LostFocus and can disagree with the real foreground.
 pub(crate) fn focused(app: &AppHandle) -> bool {
+    is_ours(foreground(), app.state::<Pad>().own_window.load(Relaxed))
+}
+
+fn is_ours(fg: isize, own: isize) -> bool {
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor}};
-    let fg = foreground();
     // popups we own (the page's confirm() dialog) count as us
-    fg != 0 && unsafe { GetAncestor(HWND(fg as _), GA_ROOTOWNER) }.0 as isize == app.state::<Pad>().own_window.load(Relaxed)
+    fg != 0 && unsafe { GetAncestor(HWND(fg as _), GA_ROOTOWNER) }.0 as isize == own
 }
 
 /// Worth handing focus back to: not a shell surface (Start, search, Win+V, taskbar), which is
@@ -350,8 +387,8 @@ impl Slam {
     }
 }
 
-/// Shake detector: while a mouse button is held, `need` quick reversals of horizontal direction
-/// (each leg at least `leg` px, all within a second) count as a shake. Fires once per hold.
+/// Three horizontal reversals within a second, each during a Windows drag.
+/// Check the drag image only on reversals, including the one that opens the Shelf.
 #[derive(Default)]
 struct Shake {
     dir: f64,
@@ -361,25 +398,32 @@ struct Shake {
 }
 
 impl Shake {
-    fn step(&mut self, x: f64, held: bool, leg: f64, need: usize, now: Instant) -> bool {
-        if !held {
+    fn step(&mut self, x: f64, eligible: bool, scale: f64, now: Instant, drag_active: impl FnOnce() -> bool) -> bool {
+        if !eligible {
             *self = Self { leg_from: x, ..Default::default() };
+            return false;
+        }
+        if self.fired {
             return false;
         }
         let dx = x - self.leg_from;
         if self.dir != 0. && dx * self.dir > 0. {
             self.leg_from = x; // still going the same way: this is the new far end
-        } else if dx.abs() >= leg {
-            if self.dir != 0. {
-                self.turns.push(now); // came back 30 px from the far end: a reversal
-            }
+        } else if dx.abs() >= 16. * scale {
+            let reversed = self.dir != 0.;
             self.dir = dx.signum();
             self.leg_from = x;
-        }
-        self.turns.retain(|t| now.duration_since(*t).as_millis() <= 1000);
-        if self.turns.len() >= need && !self.fired {
-            self.fired = true; // one open per held button
-            return true;
+            if !reversed {
+                return false;
+            }
+            if !drag_active() {
+                self.turns.clear();
+                return false;
+            }
+            self.turns.retain(|t| now.duration_since(*t) <= Duration::from_secs(1));
+            self.turns.push(now);
+            self.fired = self.turns.len() >= 3;
+            return self.fired;
         }
         false
     }
@@ -399,7 +443,33 @@ fn file_drag() -> bool {
     false
 }
 
-/// Polls the cursor and focus. Opening needs a slam: with the cursor pinned on the edge zone, the
+/// The click-through window receives no DOM mouse events. Use the page's actual settled
+/// bounds so corners, vertical layouts and expanding music/timer pills all work.
+#[tauri::command]
+pub fn set_pill_rect(st: State<Pad>, rect: [f64; 4]) {
+    *st.pill_rect.lock().unwrap() = Some(rect);
+}
+
+#[derive(Default)]
+struct Hover {
+    since: Option<Instant>,
+    blocked: bool,
+}
+
+impl Hover {
+    fn step(&mut self, inside: bool, suppress: bool, now: Instant, delay: f64) -> bool {
+        if !inside || suppress {
+            self.since = None;
+            self.blocked = inside;
+        } else if !self.blocked && now.duration_since(*self.since.get_or_insert(now)).as_secs_f64() * 1000. >= delay {
+            self.blocked = true; // closing under the cursor must not immediately reopen
+            return true;
+        }
+        false
+    }
+}
+
+/// Polls the cursor and focus. A slam is independent of hover: with the cursor pinned on the edge zone, the
 /// mouse must keep moving into the wall (raw input) by `slam_push` counts, so merely resting on
 /// the edge (browser tabs, taskbar) does nothing. Devices without relative raw input (touchpads,
 /// pens, remote desktop) fall back to holding at the edge for `slam_dwell_ms`. Closes on focus
@@ -413,13 +483,15 @@ pub(crate) fn watch_mouse(app: AppHandle) {
     let mut over_alert = false; // cursor over the alert card, which is then the only clickable part
     let mut bar_through = false; // open quick-capture bar: the window lets clicks through outside it
     let mut shake = Shake::default();
+    let mut hover = Hover::default();
+    let mut last_fg = 0;
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.;
     loop {
         thread::sleep(Duration::from_millis(16));
         tick = tick.wrapping_add(1);
         if tick % 60 == 0 {
             // ~1s: re-dock after resolution / scaling changes, and track fullscreen apps
-            let now = app.primary_monitor().ok().flatten().map(|m| {
+            let now = dock_monitor(&app).ok().flatten().map(|m| {
                 let wa = m.work_area();
                 (*m.position(), *m.size(), wa.position, wa.size, m.scale_factor().to_bits())
             });
@@ -442,31 +514,42 @@ pub(crate) fn watch_mouse(app: AppHandle) {
             raw_ok = false;
         }
         last_pos = (x, y);
-        let has_focus = focused(&app);
-        if !has_focus {
+        let fg = foreground();
+        let has_focus = is_ours(fg, st.own_window.load(Relaxed));
+        if fg != last_fg && !has_focus {
             // what the user is in right now: paste and focus hand-back target it, open or not
-            let fg = foreground();
             if app_window(fg) {
                 st.prev_window.store(fg, Relaxed);
             }
         }
-        if st.detached.load(Relaxed) {
-            // popped out: a normal window, no slams and no auto-close
+        last_fg = fg;
+        if st.detached.load(Relaxed) || picker::active() {
+            // Never trigger edge gestures while picking a pixel or popped out.
+            shake = Shake::default();
             (slam, armed, away_since, had_focus, reached) = (Slam::default(), false, None, false, false);
+            hover = Hover { blocked: true, since: None };
             continue;
         }
         let geo = *st.geo.lock().unwrap();
-        let c = st.cfg.lock().unwrap().clone();
+        // Copy just the scalars. Cloning the config here copied every pinned note name at 60 Hz.
+        let (blur, leave, delay, shake_open, slam_on, push, dwell, focus, hover_on, hover_ms) = {
+            let c = st.cfg.lock().unwrap();
+            (c.collapse_on_blur, c.collapse_on_leave, c.leave_delay_ms, c.shake_open,
+             c.slam, c.slam_push, c.slam_dwell_ms, c.slam_focus, c.hover_open && c.dock_style != "invisible", c.hover_delay_ms)
+        };
         let at_edge = geo.zone.contains(x, y);
         if st.open.load(Relaxed) {
             (slam, armed) = (Slam::default(), false);
+            shake = Shake::default();
+            hover = Hover { blocked: true, since: None };
+            over_alert = false;
             if st.dragging.load(Relaxed) {
                 // dragging a file out: focus and pointer leave on purpose, that's not a dismissal
                 (had_focus, away_since) = (has_focus, None);
                 continue;
             }
             let pinned = st.pinned.load(Relaxed);
-            if had_focus && !has_focus && c.collapse_on_blur && !pinned {
+            if had_focus && !has_focus && blur && !pinned {
                 had_focus = false;
                 set_open_later(&app, false, false);
                 continue;
@@ -474,7 +557,7 @@ pub(crate) fn watch_mouse(app: AppHandle) {
             had_focus = has_focus;
             // quick capture: the page marks the bar (set_interactive) as the only part that takes clicks
             let bar = if st.interactive.load(Relaxed) { *st.alert_rect.lock().unwrap() } else { None };
-            let through = bar.is_some_and(|r| !Rect { x: geo.win.x + r[0], y: geo.win.y + r[1], w: r[2], h: r[3] }.contains(x, y));
+            let through = bar.is_some_and(|r| !geo.win.child(r).contains(x, y));
             if through != bar_through {
                 bar_through = through;
                 set_click_through(&app, through);
@@ -483,11 +566,11 @@ pub(crate) fn watch_mouse(app: AppHandle) {
             let inside = geo.hover.contains(x, y);
             reached |= inside;
             // a panel opened for a drag (shake) stays until the button is released away from it
-            let away = c.collapse_on_leave && !pinned && !has_focus && !inside && !mouse_down() && (reached || ms(opened_at) > 1500.);
+            let away = leave && !pinned && !has_focus && !inside && !mouse_down() && (reached || ms(opened_at) > 1500.);
             match (away, away_since) {
                 (false, _) => away_since = None,
                 (true, None) => away_since = Some(Instant::now()),
-                (true, Some(t)) if ms(t) >= c.leave_delay_ms => {
+                (true, Some(t)) if ms(t) >= delay => {
                     away_since = None;
                     set_open_later(&app, false, false);
                 }
@@ -495,30 +578,32 @@ pub(crate) fn watch_mouse(app: AppHandle) {
             }
         } else {
             (away_since, had_focus, reached) = (None, false, false);
-            let card = *st.alert_rect.lock().unwrap();
-            let hot = st.interactive.load(Relaxed)
-                && card.is_some_and(|r| Rect { x: geo.win.x + r[0], y: geo.win.y + r[1], w: r[2], h: r[3] }.contains(x, y));
+            bar_through = false;
+            let card = if st.interactive.load(Relaxed) { *st.alert_rect.lock().unwrap() } else { None };
+            let hot = card.is_some_and(|r| geo.win.child(r).contains(x, y));
             if hot != over_alert && card.is_some() {
                 set_click_through(&app, !hot);
             }
             over_alert = hot && card.is_some();
             armed |= !at_edge; // the cursor must leave the edge before the next slam counts
-            // shaking a file you're dragging (button held, quick left-right wiggles) opens the Shelf;
-            // a real file drag needs less of it than any other held-button wiggle (selecting, drawing)
+            let now = Instant::now();
             let held = mouse_down();
             let scale = screen.map_or(1., |s| f64::from_bits(s.4));
-            let (leg, need) = if held && file_drag() { (16. * scale, 3) } else { (24. * scale, 4) };
-            if c.shake_open && shake.step(x, held, leg, need, Instant::now()) && !fullscreen {
+            let eligible = shake_open && held && !fullscreen && !st.dragging.load(Relaxed);
+            if shake.step(x, eligible, scale, now, file_drag) {
                 let _ = app.emit("shake", ());
                 opened_at = Instant::now();
                 set_open_later(&app, true, false); // never focus mid-drag: it breaks Explorer's drag loop
+                continue;
             }
+            let inside = hover_on && st.pill_rect.lock().unwrap().is_some_and(|r| geo.win.child(r).contains(x, y));
+            let hovered = hover.step(inside, held || fullscreen || card.is_some(), now, hover_ms);
             let (into, along) = (dx * geo.out.0 + dy * geo.out.1, (dx * geo.out.1 - dy * geo.out.0).abs());
-            let slammed = slam.step(at_edge, into, along, raw_ok, Instant::now(), c.slam_push, c.slam_dwell_ms);
-            if c.slam && armed && slammed && !fullscreen {
+            let slammed = slam_on && slam.step(at_edge, into, along, raw_ok, now, push, dwell);
+            if hovered || (armed && slammed && !fullscreen) {
                 (slam, armed, opened_at) = (Slam::default(), false, Instant::now());
                 // focusing mid-drag breaks Explorer's drag loop, so never while a button is held
-                set_open_later(&app, true, c.slam_focus && !mouse_down());
+                set_open_later(&app, true, !hovered && focus && !held);
             }
         }
     }
@@ -641,7 +726,7 @@ pub fn set_detached(app: AppHandle, on: bool) -> Res<()> {
             let [mut x, mut y, mut fw, mut fh] = if on_screen {
                 r
             } else {
-                let m = app.primary_monitor().map_err(err)?.ok_or("No monitor found")?;
+                let m = dock_monitor(&app).map_err(err)?.ok_or("No monitor found")?;
                 let (p, s) = (m.work_area().position, m.work_area().size);
                 let (fw, fh) = (s.width as f64 * 0.62, s.height as f64 * 0.72);
                 [p.x as f64 + (s.width as f64 - fw) / 2., p.y as f64 + (s.height as f64 - fh) / 2., fw, fh]
@@ -839,6 +924,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hover_requires_continuous_dwell_and_reentry() {
+        let mut h = Hover::default();
+        let t = Instant::now();
+        let mut tick = |ms, inside, blocked| h.step(inside, blocked, t + Duration::from_millis(ms), 350.);
+        assert!(!tick(0, true, false));
+        assert!(!tick(349, true, false));
+        assert!(!tick(350, false, false));
+        assert!(!tick(400, true, false));
+        assert!(tick(750, true, false));
+        assert!(!tick(1500, true, false));
+        assert!(!tick(1510, false, false));
+        assert!(!tick(1520, true, true));
+        assert!(!tick(2000, true, false));
+        assert!(!tick(2010, false, false));
+        assert!(!tick(2020, true, false));
+        assert!(tick(2370, true, false));
+    }
+
+    #[test]
+    fn dock_on_scaled_display_left_of_primary() {
+        let mon = Rect { x: -2560., y: -300., w: 2560., h: 1440. };
+        let (win, g) = layout(&Config::default(), mon, mon, 1.5);
+        assert_eq!((win.x + win.w / 2., win.y), (-1280., -300.));
+        assert!(g.zone.contains(-1280., -300.));
+        assert!(!g.zone.contains(960., 0.));
+    }
+
+    #[test]
     fn slam_zone_and_hover_follow_the_edge() {
         let mon = Rect { x: 0., y: 0., w: 1920., h: 1080. };
         let work = Rect { h: 1032., ..mon }; // taskbar at the bottom
@@ -880,46 +993,68 @@ mod tests {
     }
 
     #[test]
-    fn shake_needs_quick_reversals_while_holding() {
+    fn shake_ignores_held_clicks_and_cancelled_drags() {
+        let t = Instant::now();
+        let mut s = Shake::default();
+        // Both mouse buttons feed the same held flag. No amount of motion alone counts.
+        let position = |i: u64| if i.is_multiple_of(2) { 0. } else { 120. };
+        for i in 0..20 {
+            assert!(!s.step(position(i), true, 1., t + Duration::from_millis(i * 40), || false));
+        }
+        assert!(s.turns.is_empty());
+        // Cancel just before the third turn, without releasing the mouse.
+        let mut turn = |i: u64, dragging| {
+            s.step(position(i), true, 1., t + Duration::from_millis(800 + i * 50), || dragging)
+        };
+        assert!(!turn(0, true));
+        assert!(!turn(1, true));
+        assert!(!turn(2, false));
+        assert!(!turn(3, true));
+        assert!(!turn(4, true));
+        assert!(turn(5, true));
+    }
+
+    #[test]
+    fn shake_needs_quick_reversals_during_a_drag() {
         let t = Instant::now();
         let at = |ms: u64| t + Duration::from_millis(ms);
         let mut s = Shake::default();
         // a slow drag across the screen is not a shake
-        assert!(!(0..40).any(|i| s.step(i as f64 * 20., true, 30., 4, at(i * 16))));
-        // four quick wiggles of 60 px are
+        assert!(!(0..40).any(|i| s.step(i as f64 * 20., true, 1., at(i * 16), || panic!("no reversal to check"))));
+        // quick wiggles of 60 px are
         let mut s = Shake::default();
         let mut fired = false;
         for (i, x) in [0., 60., 0., 60., 0., 60., 0.].iter().enumerate() {
-            fired |= s.step(*x, true, 30., 4, at(i as u64 * 60));
+            fired |= s.step(*x, true, 1., at(i as u64 * 60), || true);
         }
         assert!(fired);
         // and only once while the button stays down; releasing re-arms
-        assert!(!s.step(60., true, 30., 4, at(500)));
-        assert!(!s.step(60., false, 30., 4, at(520)));
+        assert!(!s.step(60., true, 1., at(500), || true));
+        assert!(!s.step(60., false, 1., at(520), || true));
         assert!(!s.fired);
         // a modest 45 px wiggle sampled every 16 ms (5 px steps) after a steady drag also fires
         let mut s = Shake::default();
         let (mut x, mut fired, mut i) = (0., false, 0u64);
         for _ in 0..40 {
             x += 5.;
-            s.step(x, true, 30., 4, at(i * 16));
+            s.step(x, true, 1., at(i * 16), || true);
             i += 1;
         }
         for leg in 0..6 {
             for _ in 0..9 {
                 x += if leg % 2 == 0 { -5. } else { 5. };
-                fired |= s.step(x, true, 30., 4, at(i * 16));
+                fired |= s.step(x, true, 1., at(i * 16), || true);
                 i += 1;
             }
         }
         assert!(fired, "45 px triangle shake should open");
         // dragging a file: three relaxed wiggles (~4 per second, 30 px at 150%) are enough
         let mut s = Shake::default();
-        let fired = [0., 30., 0., 30., 0.].iter().enumerate().any(|(i, x)| s.step(*x, true, 24., 3, at(i as u64 * 240)));
+        let fired = [0., 30., 0., 30., 0.].iter().enumerate().any(|(i, x)| s.step(*x, true, 1.5, at(i as u64 * 240), || true));
         assert!(fired, "a relaxed shake while dragging a file");
         let mut s = Shake::default();
-        let fired = [0., 30., 0., 30., 0.].iter().enumerate().any(|(i, x)| s.step(*x, true, 36., 4, at(i as u64 * 240)));
-        assert!(!fired, "the same wiggle without a file drag");
+        let fired = [0., 30., 0., 30., 0.].iter().enumerate().any(|(i, x)| s.step(*x, true, 1.5, at(i as u64 * 600), || true));
+        assert!(!fired, "slow direction changes should expire");
     }
 
     #[test]

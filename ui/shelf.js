@@ -1,11 +1,12 @@
 // Shelf tab: park files for a moment (drop them here, or shake one you're dragging), then drag
 // them out into any app, copy them, or zip them. Items are references; nothing is copied or moved.
-import { h, icon, iconBtn, call, listen, toast, assetUrl, ago, clamp, menu } from './core.js';
+import { state, h, icon, iconBtn, call, listen, toast, assetUrl, ago, clamp, menu } from './core.js';
 import { copyTextFrom } from './ocr.js';
 
 const MOVES = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
 const ZIP = icon('file').replace('</svg>', '<path d="M9.5 8.5h2M9.5 11.5h2M9.5 14.5h2M10.5 17v1.5"/></svg>'); // a file with a zipper
 let pane, grid, bar, zipRow, zipInput, count;
+let convertRow, converting = false;
 let items = [], cards = [], known = null, cur = 0, anchor = 0, collapseOn = -1, noClick = false;
 let lifting = false, dragging = 0; // a native drag is running / a drop landing now is our own drag coming back
 const sel = new Set();
@@ -148,6 +149,52 @@ async function clear() {
   if (items.length) set(await call('shelf_clear'));
 }
 
+function askConvert() {
+  const ids = picked(), files = items.filter(i => ids.includes(i.id));
+  const pdf = i => i.kind === 'file' && /\.pdf$/i.test(i.name);
+  if (!files.length || !convertRow.hidden || !zipRow.hidden) return;
+  if (files.some(i => i.kind !== 'image' && !pdf(i))) return toast('Choose only images or PDFs');
+  const hasPdf = files.some(pdf);
+  const formats = [['png', 'PNG'], ['jpg', 'JPEG'], ['webp', 'WebP'], ['bmp', 'BMP']];
+  if (!hasPdf) formats.push(['pdf', files.length > 1 ? 'One PDF' : 'PDF']);
+  const format = h('select', { 'aria-label': 'Output format' }, formats.map(([value, label]) => h('option', { value }, label)));
+  const pages = h('select', { 'aria-label': 'PDF pages', hidden: !hasPdf },
+    h('option', { value: 'first' }, 'First page'), h('option', { value: 'all' }, 'All pages'));
+  const note = h('span.muted');
+  const describe = () => note.textContent = format.value === 'pdf' && files.length > 1
+    ? 'Shelf order → Downloads' : `${files.length} file${files.length === 1 ? '' : 's'} → Downloads`;
+  format.onchange = describe;
+  describe();
+  const run = h('button.btn', { type: 'button', onclick: async () => {
+    if (converting) return;
+    converting = convertRow.inert = true;
+    run.textContent = 'Converting…';
+    const result = await call('shelf_convert', { ids, format: format.value, allPages: pages.value === 'all' });
+    converting = convertRow.inert = false;
+    run.textContent = 'Convert';
+    if (!result) return format.focus();
+    if (result.some(id => !known?.has(id))) set(await call('get_shelf'));
+    sel.clear();
+    for (const id of result) if (known?.has(id)) sel.add(id);
+    cur = anchor = Math.max(0, items.findIndex(i => sel.has(i.id)));
+    paint();
+    cancelConvert(state.tab === 'shelf');
+    cards[cur]?.scrollIntoView({ block: 'nearest' });
+    toast('Converted to Downloads');
+  } }, 'Convert');
+  convertRow.replaceChildren(format, pages, run, iconBtn('x', 'Cancel (Esc)', () => cancelConvert()), note);
+  grid.inert = bar.hidden = true;
+  convertRow.hidden = false;
+  format.focus();
+}
+
+function cancelConvert(focus = true) {
+  if (convertRow.hidden || converting) return;
+  convertRow.hidden = true;
+  grid.inert = bar.hidden = false;
+  if (focus) grid.focus({ preventScroll: true });
+}
+
 function askZip() {
   if (!items.length) return;
   const d = new Date(), p = n => String(n).padStart(2, '0');
@@ -224,6 +271,7 @@ function openMenu(at) {
     'sep',
     { label: s ? `Copy ${s > 1 ? `${s} files` : 'file'}` : 'Copy all', icon: 'copy', kbd: 'Ctrl+C', run: copy, disabled: !n },
     one?.kind === 'image' && { label: 'Copy text', icon: 'scan-text', run: () => copyTextFrom(one.path) },
+    { label: 'Convert…', icon: 'wand', kbd: 'C', run: askConvert, disabled: !some },
     { label: s ? 'Zip selected…' : 'Zip all…', icon: 'file', kbd: 'Z', run: askZip, disabled: !n },
     'sep',
     { label: s > 1 ? `Remove ${s} from shelf` : 'Remove from shelf', icon: 'trash', kbd: 'Del', run: remove, danger: true, disabled: !s },
@@ -245,6 +293,7 @@ export default {
     bar = h('div.toolbar.shelf-bar', {},
       act(icon('copy'), 'Copy', 'Copy files to the clipboard (Ctrl+C)', copy, 'any'),
       act(ZIP, 'Zip', 'Zip into Downloads (Z)', askZip, 'any'),
+      act(icon('wand'), 'Convert', 'Convert images or PDFs (C)', askConvert, 'sel'),
       act(icon('expand'), 'Open', 'Open (Enter)', open, 'sel'),
       act(icon('folder'), 'Reveal', 'Show in Explorer (R)', reveal, 'sel'),
       act(icon('trash'), 'Remove', 'Remove from the shelf (Delete)', remove, 'sel'),
@@ -282,8 +331,9 @@ export default {
       openMenu(e);
     });
 
-    pane.append(bar, zipRow, grid,
-      h('div.shelf-hint.muted', {}, 'Drag out · Ctrl+C copy · Z zip · Enter open · R reveal · Del remove · Ctrl+A all'));
+    convertRow = h('div.toolbar.shelf-convert', { hidden: true });
+    pane.append(bar, zipRow, convertRow, grid,
+      h('div.shelf-hint.muted', {}, 'Drag out · Ctrl+C copy · C convert · Z zip · Enter open · R reveal · Del remove'));
     // one-shot animation classes (new, sent, copied) clear themselves: keyframes are named shelf-<class>
     pane.addEventListener('animationend', e => {
       const c = e.animationName.replace('shelf-', '');
@@ -299,12 +349,16 @@ export default {
     call('get_shelf').then(set);
     grid.focus({ preventScroll: true });
   },
-  hide() { cancelZip(false); },
+  hide() { cancelZip(false); cancelConvert(false); },
   onOpen() {},
-  onClose() { cancelZip(false); },
+  onClose() { cancelZip(false); cancelConvert(false); },
 
   keydown(e) {
     const k = e.key, t = e.target, key = k.toLowerCase(), done = () => (e.preventDefault(), true);
+    if (!convertRow.hidden) {
+      if (k === 'Escape' && !converting) return cancelConvert(), done();
+      return false;
+    }
     if (t === zipInput) {
       if (k === 'Enter' && !e.isComposing) return doZip(), done();
       if (k === 'Escape') return cancelZip(), done();
@@ -324,6 +378,7 @@ export default {
     if (k === 'Enter') return open(), done();
     if (key === 'r') return reveal(), done();
     if (key === 'z') return askZip(), done();
+    if (key === 'c' && zipRow.hidden) return askConvert(), done();
     if (k === 'Delete') return remove(), done();
     if (k === 'ContextMenu' || (k === 'F10' && e.shiftKey)) return openMenu(cards[cur] ?? grid), done();
     if (k === 'Escape' && sel.size) { sel.clear(); paint(); return done(); } // first Esc clears; the next closes

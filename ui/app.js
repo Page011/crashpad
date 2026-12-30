@@ -7,12 +7,16 @@ import shots from './shots.js';
 import reminders from './reminders.js';
 import shelf from './shelf.js';
 import live from './live.js';
+import calculator from './calculator.js';
+import downloads from './downloads.js';
 import settings from './settings.js';
 import { mountActivity } from './activity.js';
 import palette from './palette.js';
 import { mountPicker } from './picker.js';
 
-const mods = [clips, notes, shots, reminders, shelf, live, settings];
+// Preserve Ctrl+7 for Settings while keeping it at the end of the strip.
+const shortcuts = [clips, notes, shots, reminders, shelf, live, settings, calculator, downloads];
+const mods = [clips, notes, shots, reminders, shelf, live, calculator, downloads, settings];
 const island = $('#island'), tabs = $('#tabs'), root = document.documentElement, body = document.body;
 const ind = h('span.tab-ind', { 'aria-hidden': 'true' }); // sliding highlight behind the active tab
 const tools = h('span.tab-tools');
@@ -90,9 +94,14 @@ const dirty = new Set();
 function setConfig(patch, delay = 300) {
   Object.assign(state.cfg, patch);
   for (const k in patch) dirty.add(k);
-  applyConfig();
-  clearTimeout(cfgTimer);
-  cfgTimer = setTimeout(() => (saving = saving.then(saveConfig)), delay);
+  // Remembering a tab or note has no visual effect.
+  const remember = Object.keys(patch).every(k => k === 'lastTab' || k === 'lastNote');
+  if (!remember) applyConfig();
+  // Coalesce tab switches without postponing an earlier settings edit.
+  if (!remember || !cfgTimer) {
+    clearTimeout(cfgTimer);
+    cfgTimer = setTimeout(() => (saving = saving.then(saveConfig)), delay);
+  }
   return new Promise(r => waiting.push(r));
 }
 
@@ -114,8 +123,8 @@ async function saveConfig() {
   done.forEach(r => r());
 }
 
-function flushConfig() {
-  if (cfgTimer) {
+function flushConfig(key) {
+  if (cfgTimer && (!key || dirty.has(key))) {
     clearTimeout(cfgTimer);
     saving = saving.then(saveConfig);
   }
@@ -125,9 +134,9 @@ function flushConfig() {
 // ---------- tabs ----------
 
 function buildTabs() {
-  tabs.replaceChildren(ind, ...mods.map((m, i) => h('button.tab', {
+  tabs.replaceChildren(ind, ...mods.map(m => h('button.tab', {
     type: 'button', role: 'tab', id: 'tab-' + m.id, dataset: { tab: m.id }, 'aria-label': m.label,
-    title: `${m.label} (Ctrl+${i + 1})`, html: icon(m.icon), onclick: () => showTab(m.id),
+    title: `${m.label} (Ctrl+${shortcuts.indexOf(m) + 1})`, html: icon(m.icon), onclick: () => showTab(m.id),
   }, h('span', {}, m.label))), h('span.spacer'), tools);
   renderTools();
 }
@@ -161,7 +170,11 @@ async function toggleOnTop() {
 
 function placeIndicator() {
   const b = tabs.querySelector('.tab[aria-selected=true]');
-  if (b) ind.style.cssText = `translate:${b.offsetLeft}px ${b.offsetTop}px;width:${b.offsetWidth}px;height:${b.offsetHeight}px`;
+  if (b) {
+    ind.style.cssText = `translate:${b.offsetLeft}px ${b.offsetTop}px;width:${b.offsetWidth}px;height:${b.offsetHeight}px`;
+    if (tabs.scrollWidth > tabs.clientWidth || tabs.scrollHeight > tabs.clientHeight)
+      b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
 }
 new ResizeObserver(placeIndicator).observe(tabs);
 
@@ -173,13 +186,15 @@ function showTab(id) {
   for (const b of $$('.tab', tabs)) b.setAttribute('aria-selected', b.dataset.tab === m.id);
   for (const s of $$('.panes > section')) s.classList.toggle('active', s.dataset.pane === m.id);
   placeIndicator();
-  run(m, 'show');
+  if (state.isOpen) run(m, 'show');
   if (was !== m) emit('tab', m.id);
-  if (was && was !== m && m.id !== 'settings' && state.cfg.notesDir) setConfig({ lastTab: m.id }, 1500); // survives restarts
+  if (was && was !== m && m.id !== 'settings' && state.cfg.lastTab !== m.id) {
+    setConfig({ lastTab: m.id }, 1500);
+  }
 }
 
 /** Which tab an opening panel should show. */
-const openTab = () => (state.cfg.defaultTab === 'last' ? state.tab : state.cfg.defaultTab);
+const openTab = () => (state.cfg.defaultTab === 'last' ? state.cfg.lastTab : state.cfg.defaultTab);
 
 /** Arrow keys on a focused tab button move between tabs (standard tablist behaviour). */
 function tabArrows(e) {
@@ -197,6 +212,7 @@ function tabArrows(e) {
 function setOpen(open) {
   if (open === state.isOpen) return;
   state.isOpen = open;
+  if (!open) $('#toast').classList.remove('show');
   island.classList.remove('peeking', 'dropping');
   island.classList.toggle('open', open);
   for (const m of mods) run(m, open ? 'onOpen' : 'onClose');
@@ -236,6 +252,7 @@ function showAlert(a) {
   alertTimer = setTimeout(dismissAlert, 20000);
   renderAlert();
   if (!state.isOpen) interactive();
+  return () => { if (alertNow === a) dismissAlert(); };
 }
 
 // Only the card takes clicks: tell Rust where it is once the island has grown into it.
@@ -283,6 +300,7 @@ async function quit() {
 }
 
 Object.assign(shell, {
+  shortcuts,
   close: () => call('close_panel'),
   showTab,
   setConfig,
@@ -328,7 +346,7 @@ document.addEventListener('keydown', e => {
   const digit = /^Digit\d$/.test(e.code) ? +e.code.slice(5) : /^\d$/.test(k) ? +k : 0;
   if (e.ctrlKey && !e.altKey && !e.shiftKey && digit >= 1 && digit <= mods.length) {
     e.preventDefault();
-    return showTab(mods[digit - 1].id);
+    return showTab(shortcuts[digit - 1].id);
   }
   if (e.ctrlKey && k === 'Tab') {
     e.preventDefault();
@@ -397,10 +415,24 @@ document.addEventListener('mousedown', e => {
 
 // ---------- boot ----------
 
+// The collapsed window is click-through. Send its resting bounds once after a resize,
+// never on every animation frame. The native watcher already tracks the mouse.
+let pillTimer;
+function measurePill() {
+  clearTimeout(pillTimer);
+  if (state.isOpen) return;
+  pillTimer = setTimeout(() => {
+    if (state.isOpen || state.detached || alertNow || island.classList.contains('peeking')) return;
+    const r = island.getBoundingClientRect(), d = devicePixelRatio;
+    call('set_pill_rect', { rect: [r.left * d, r.top * d, r.width * d, r.height * d] });
+  }, 80);
+}
+
 (async () => {
   Object.assign(state.cfg, await T.core.invoke('get_config'));
   applyConfig();
   buildTabs();
+  mountActivity($('#activity'));
   for (const m of mods) run(m, 'mount', $(`section[data-pane="${m.id}"]`));
   await Promise.all([
     listen('open', setOpen),
@@ -421,14 +453,21 @@ document.addEventListener('mousedown', e => {
     listen('shake', () => (state.isOpen ? showTab('shelf') : (pendingTab = 'shelf'))),
     listen('capture', () => palette.open({ capture: !state.isOpen })),
   ]);
-  mountActivity($('#activity'));
   palette.mount(island);
   mountPicker();
   showTab(state.cfg.defaultTab === 'last' ? state.cfg.lastTab : state.cfg.defaultTab);
   body.classList.add('ready');
+  new ResizeObserver(measurePill).observe(island);
+  addEventListener('resize', measurePill);
+  new MutationObserver(measurePill).observe(island, { attributes: true, attributeFilter: ['class'] });
   const r = await T.core.invoke('ready');
   if (r.detached) setDetachedUI(true);
   if (r.open) setOpen(true); // e.g. the hotkey during startup, before 'open' was being listened to
+  if (r.firstLaunch && !r.open && !state.isOpen) {
+    pendingTab = 'settings';
+    await call('open_panel');
+    setConfig({}, 0); // create config.json so the walkthrough is only auto-opened once
+  }
   if (r.notice) toast(r.notice, true);
 })().catch(e => {
   console.error(e);

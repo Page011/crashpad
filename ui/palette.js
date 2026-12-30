@@ -3,58 +3,14 @@
 // a sum ("12*7"), "timer 10m tea", "remind me to call mum tomorrow 5pm", "new note …"; anything
 // else can go to Inbox.md. In capture mode (.island.capture) the island is just the bar.
 import { state, on, $, h, icon, toast, peek, call, shell, ago, closeMenu } from './core.js';
-import notes from './notes.js';
+import notes, { listNotes } from './notes.js';
 import { pickColor } from './picker.js';
 import { parseWhen } from './reminders.js';
-import { parseTimer, mmss } from './live.js';
+import { parseTimer, mmss, startFocus, currentFocus, showFocus } from './live.js';
+import { calculate as calc } from './math.js';
+export { calc };
 
 const CAP = 4; // rows per group (and results under the capture bar)
-const TABS = [['clipboard', 'Clipboard', 'clipboard'], ['notes', 'Notes', 'note'], ['shots', 'Screenshots', 'image'],
-  ['reminders', 'Reminders', 'bell'], ['shelf', 'Shelf', 'folder'], ['live', 'Live', 'sparkle'], ['settings', 'Settings', 'settings']];
-
-/** Plain arithmetic (digits . + - * / % ^ and brackets, optionally after "="): its value, else null.
- *  Needs an operator or the "=", so a bare number stays text. Recursive descent, never eval. */
-export function calc(q) {
-  const t = q.trim(), s = t.replace(/^=/, '');
-  if (/[^\d.\s+\-*/%^()]/.test(s) || !(s !== t || /.[-+*/%^]/.test(s.replace(/\s+/g, '')))) return null;
-  const tok = s.match(/\d+\.?\d*|\.\d+|\S/g) ?? [];
-  let i = 0;
-  const eat = c => tok[i] === c && ++i;
-  const atom = () => {
-    if (eat('(')) {
-      const v = sum();
-      if (!eat(')')) throw 0;
-      return v;
-    }
-    if (!/^[\d.]/.test(tok[i] ?? '')) throw 0;
-    return +tok[i++];
-  };
-  const pow = () => { const b = atom(); return eat('^') ? b ** unary() : b; }; // right-assoc, above unary minus
-  const unary = () => (eat('-') ? -unary() : eat('+') ? unary() : pow());
-  const prod = () => {
-    let v = unary();
-    for (let op; /^[*/%]$/.test((op = tok[i]));) {
-      i++;
-      const r = unary();
-      v = op === '*' ? v * r : op === '/' ? v / r : v % r;
-    }
-    return v;
-  };
-  const sum = () => {
-    let v = prod();
-    for (let op; (op = tok[i]) === '+' || op === '-';) {
-      i++;
-      v = op === '+' ? v + prod() : v - prod();
-    }
-    return v;
-  };
-  try {
-    const v = sum();
-    return i === tok.length && Number.isFinite(v) ? +v.toPrecision(12) : null; // 0.1+0.2 → 0.3
-  } catch {
-    return null;
-  }
-}
 
 /** "Today 17:00", "Tomorrow 9:00", "Fri 9:00", "12 Mar 9:00" */
 function when(ms) {
@@ -81,7 +37,7 @@ async function newNote() {
 function commands() {
   const d = state.detached;
   return [
-    ...TABS.map(([id, title, ic], i) => ({ icon: ic, title, sub: `Tab · Ctrl+${i + 1}`, hay: `${id} tab`, verb: 'Go', nav: true, run: () => shell.showTab(id) })),
+    ...shell.shortcuts.map(({ id, label, icon }, i) => ({ icon, title: label, sub: `Tab · Ctrl+${i + 1}`, hay: `${id} tab ${id === 'shots' ? 'screenshots' : ''}`, verb: 'Go', nav: true, run: () => shell.showTab(id) })),
     { icon: 'plus', title: 'New note', sub: 'Notes', verb: 'Create', nav: true, run: newNote },
     { icon: 'scissors', title: 'Snip a screenshot', hay: 'capture screen', verb: 'Run', run: async () => (await shell.close(), ok(await call('snip'))) },
     { icon: 'pipette', title: 'Pick a colour from the screen', hay: 'color eyedropper picker', verb: 'Run', run: () => (pickColor(), true) },
@@ -102,7 +58,7 @@ function sources(d) {
     ['Clipboard', (d.get_clips ?? []).map(c => ({
       icon: c.kind === 'image' ? 'image' : c.kind === 'files' ? 'file' : 'clipboard',
       title: c.kind === 'image' ? `Image ${c.text}`.trim() : c.kind === 'files' ? c.files.map(base).join(', ') : c.text.replace(/\s+/g, ' ').trim().slice(0, 200),
-      sub: ago(c.time), hay: `${c.text} ${c.files.join(' ')}`, verb: paste ? 'Paste' : 'Copy',
+      sub: c.favoriteLabel || ago(c.time), hay: `${c.favoriteLabel || ''} ${c.text} ${c.files.join(' ')}`, verb: paste ? 'Paste' : 'Copy',
       run: async () => ok(await call('use_clip', { id: c.id, paste })) && (paste || ['Copied']),
     }))],
     ['Screenshots', (d.list_shots ?? []).map(s => ({
@@ -125,6 +81,12 @@ function typed(q) {
     const text = String(v);
     return { icon: 'calculator', title: `= ${text}`, sub: q, verb: 'Copy', run: async () => ok(await call('copy_text', { text })) && ['Copied', text] };
   }
+  if ((m = q.match(/^(?:focus|pomodoro)(?:\s+(.+))?$/i))) {
+    const active = currentFocus(), label = m[1] || '';
+    if (active) return { icon: 'focus', title: 'Show Pomodoro', sub: active.label, verb: 'Go', nav: true, run: showFocus };
+    return { icon: 'focus', title: 'Pomodoro focus', sub: label || 'Start a focus session', verb: 'Start',
+      run: async () => await startFocus(label) && ['Focus started', label] };
+  }
   if ((m = q.match(/^timer\s+(.+)/i)) && (v = parseTimer(m[1]))) {
     const { ms, label } = v, what = `${mmss(ms)}${label ? ` ${label}` : ''}`;
     return { icon: 'clock', title: `Timer ${what}`, verb: 'Start', run: async () => ok(await call('add_timer', { label, ms })) && ['Timer started', what] };
@@ -137,7 +99,7 @@ function typed(q) {
   return null;
 }
 
-const inboxRow = q => ({ icon: 'inbox', title: 'Add to Inbox', sub: q, verb: 'Add', hint: 'Add to Inbox', run: async () => ok(await call('append_inbox', { text: q })) && (notes.onOpen(), ['Added to Inbox', q]) }); // (an open Inbox.md reloads)
+const inboxRow = q => ({ icon: 'inbox', title: 'Add to Inbox', sub: q, verb: 'Add', hint: 'Add to Inbox', run: async () => ok(await call('append_inbox', { text: q })) && (notes.refreshInbox(), ['Added to Inbox', q]) }); // (an open Inbox.md reloads)
 
 /** Groups whose rows contain every word, title-prefix hits first, best group first. */
 function search(q) {
@@ -210,7 +172,7 @@ async function exec(r) {
 
 async function load() {
   const cmds = ['list_notes', 'get_clips', 'list_shots', 'get_reminders', 'get_shelf'];
-  const got = await Promise.all(cmds.map(c => call(c)));
+  const got = await Promise.all(cmds.map(c => c === 'list_notes' ? listNotes() : call(c)));
   if (!openNow) return;
   groups = sources(Object.fromEntries(cmds.map((c, i) => [c, got[i]])));
   render(true);

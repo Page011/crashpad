@@ -2,6 +2,7 @@
 //! File I/O commands are async so disk flushes never stall the window's event loop.
 
 use super::*;
+use std::collections::{HashMap, HashSet};
 
 // ---------- helpers ----------
 
@@ -109,7 +110,7 @@ fn front_matter(text: &str) -> usize {
 /// A note's title (first non-empty line, as plain text) and snippet (~90 chars of what follows).
 fn summarize(text: &str) -> (String, String) {
     let mut lines = text[front_matter(text)..].lines().map(plain).filter(|l| !l.is_empty());
-    let title = lines.next().unwrap_or_default();
+    let title = lines.next().unwrap_or_default().chars().take(200).collect();
     let mut snippet = String::new();
     for l in lines {
         if snippet.len() > 90 * 4 {
@@ -161,12 +162,19 @@ fn named_for(name: &str, stem: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct NoteMeta {
     pub name: String,
-    pub title: String,
-    pub snippet: String,
     pub modified: u64,
     pub created: u64,
-    pub words: usize,
     pub pinned: bool,
+    pub stamp: String,
+    #[serde(flatten)]
+    details: Option<Details>,
+}
+
+#[derive(Serialize, Clone, Default)]
+struct Details {
+    title: String,
+    snippet: String,
+    words: usize,
     /// Whole markdown, for the list's full-text search.
     pub text: String,
 }
@@ -182,12 +190,18 @@ pub struct NoteFile {
 
 /// Every `*.md` directly in the notes folder: pinned first, then most recently modified.
 #[tauri::command]
-pub async fn list_notes(app: AppHandle) -> Res<Vec<NoteMeta>> {
+pub async fn list_notes(app: AppHandle, known_dir: Option<String>, known: Option<HashMap<String, String>>) -> Res<Vec<NoteMeta>> {
     let dir = notes_dir(&app);
-    fs::create_dir_all(&dir).map_err(err)?;
-    let pinned = app.state::<Pad>().cfg.lock().unwrap().pinned_notes.clone();
-    // ponytail: reads every note per listing (and ships the text for search); index if folders get huge
-    let mut notes: Vec<NoteMeta> = fs::read_dir(&dir)
+    let known = known.filter(|_| known_dir.as_deref().map(Path::new) == Some(&dir)).unwrap_or_default();
+    let pinned = app.state::<Pad>().cfg.lock().unwrap().pinned_notes.iter().cloned().collect();
+    tauri::async_runtime::spawn_blocking(move || scan_notes(&dir, &pinned, &known)).await.map_err(err)?
+}
+
+// Always enumerate names and pins. Only read, summarize and transfer Markdown that
+// the webview doesn't already have. Saving still compares the exact file contents.
+fn scan_notes(dir: &Path, pinned: &HashSet<String>, known: &HashMap<String, String>) -> Res<Vec<NoteMeta>> {
+    fs::create_dir_all(dir).map_err(err)?;
+    let mut notes: Vec<NoteMeta> = fs::read_dir(dir)
         .map_err(err)?
         .flatten()
         .filter_map(|e| {
@@ -196,16 +210,21 @@ pub async fn list_notes(app: AppHandle) -> Res<Vec<NoteMeta>> {
             if !meta.is_file() || md_name(&name).is_err() {
                 return None;
             }
-            let text = unbom(&String::from_utf8_lossy(&fs::read(e.path()).ok()?)).to_owned();
-            let (title, snippet) = summarize(&text);
+            let stamp = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| format!("{}-{}-{}", t.as_nanos(), meta.len(), ms(meta.created()))).unwrap_or_default();
+            let details = if !stamp.is_empty() && known.get(&name) == Some(&stamp) {
+                None
+            } else {
+                let text = unbom(&String::from_utf8_lossy(&fs::read(e.path()).ok()?)).to_owned();
+                let (title, snippet) = summarize(&text);
+                Some(Details { title, snippet, words: count_words(&text[front_matter(&text)..]), text })
+            };
             Some(NoteMeta {
                 pinned: pinned.contains(&name),
-                title,
-                snippet,
                 modified: ms(meta.modified()),
                 created: ms(meta.created()),
-                words: count_words(&text[front_matter(&text)..]),
-                text,
+                stamp,
+                details,
                 name,
             })
         })
@@ -479,6 +498,48 @@ mod tests {
         assert_eq!(summarize(&format!("t
 {}", "word ".repeat(100))).1.chars().count(), 90);
         assert_eq!(count_words("- [ ] buy milk\n\n---"), 2);
+    }
+
+    #[test]
+    fn note_refresh_sends_only_changed_bodies() {
+        let dir = std::env::temp_dir().join(format!("crashpad-notes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.md"), "Hello").unwrap();
+        fs::write(dir.join("b.md"), "World").unwrap();
+        let first = scan_notes(&dir, &HashSet::new(), &HashMap::new()).unwrap();
+        assert!(first.iter().all(|n| n.details.is_some()));
+        let known = first.into_iter().map(|n| (n.name, n.stamp)).collect();
+        let pins = HashSet::from(["a.md".to_owned()]);
+        let next = scan_notes(&dir, &pins, &known).unwrap();
+        assert!(next[0].pinned && next.iter().all(|n| n.details.is_none()));
+        assert!(serde_json::to_value(&next[0]).unwrap().get("text").is_none());
+        fs::write(dir.join("a.md"), "External edit").unwrap();
+        fs::remove_file(dir.join("b.md")).unwrap();
+        let changed = scan_notes(&dir, &pins, &known).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].details.as_ref().unwrap().text, "External edit");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unchanged_note_refresh_keeps_payload_small() {
+        let dir = std::env::temp_dir().join(format!("crashpad-notes-size-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let body = format!("# Example notes\n{}", "a test sentence ".repeat(1023));
+        assert_eq!(body.len(), 16 * 1024);
+        for i in 0..100 {
+            fs::write(dir.join(format!("note-{i}.md")), &body).unwrap();
+        }
+        let pins = HashSet::new();
+        let all = scan_notes(&dir, &pins, &HashMap::new()).unwrap();
+        let full_bytes = serde_json::to_vec(&all).unwrap().len();
+        let known = all.into_iter().map(|n| (n.name, n.stamp)).collect();
+        let next = scan_notes(&dir, &pins, &known).unwrap();
+        let refresh_bytes = serde_json::to_vec(&known).unwrap().len() + serde_json::to_vec(&next).unwrap().len();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(next.len(), 100);
+        println!("100 × 16 KiB notes, full JSON {full_bytes} bytes, unchanged request and response {refresh_bytes} bytes");
+        assert!(refresh_bytes < full_bytes / 40);
     }
 
     #[test]

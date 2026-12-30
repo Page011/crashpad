@@ -368,6 +368,8 @@ body[data-style] .island.activity:not(.open, .peeking, .alerting)::after { opaci
 .act-level { display: flex; flex: none; width: 44px; height: 4px; border-radius: 99px; background: var(--surface-2); overflow: clip; }
 .act-level > i { width: var(--v, 0%); border-radius: inherit; background: var(--fg); transition: width .2s var(--ease), height .2s var(--ease); }
 .act-level.off > i { background: var(--muted); }
+.activity[data-kind=pomodoro] .act-level > i { background: var(--accent); }
+.activity[data-kind=pomodoro] .act-ok + .act-level > i { background: var(--ok); }
 /* side docks: a short stacked form */
 body[data-orient=vertical] .island > .activity { flex-direction: column; width: var(--i-cw); height: max-content; max-width: none; max-height: var(--i-amax); padding: 8px 0; gap: 6px; }
 body[data-orient=vertical]:is([data-style=pill], [data-style=notch]):not(.detached, .fullscreen) .island.activity:not(.open, .peeking, .alerting) {
